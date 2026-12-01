@@ -1,4 +1,4 @@
-"""v3c"""
+"""final v4b"""
 import gc
 import math
 import time
@@ -325,6 +325,12 @@ def _make_engine(tables, live, start_counts, config):
     prove_min_ply = config["prove_min_ply"]
     use_veto, veto_share, veto_horizon = config["use_veto"], config["veto_share"], config["veto_horizon"]
     veto_min_ply, veto_moves = config["veto_min_ply"], config["veto_moves"]
+    use_trap, trap_share, trap_margin = config["use_trap"], config["trap_share"], \
+        config["trap_margin"] * _UNIT
+    trap_cands, trap_less, trap_cap, trap_gain = config["trap_cands"], config["trap_less"], \
+        config["trap_cap"], config["trap_gain"]
+    trap_min_ply, trap_lo, trap_hi = config["trap_min_ply"], config["trap_lo"] * _UNIT, \
+        config["trap_hi"] * _UNIT
     use_hist, use_kill = config["use_hist"], config["use_kill"]
     quiescence_limit = -config["q_plies"] if config["use_qs"] else 0
     quiescence_guard = config["q_guard"]
@@ -2534,7 +2540,6 @@ def _make_engine(tables, live, start_counts, config):
         return root_node[0], root_node[1], root_node[3], proof_nodes + 32 \
             - proof_budget, sum(map(len, proof_table))
 
-    # Verify every legal defensive reply.
     def verify_proof(our_small, our_medium, our_large, their_small, their_medium, their_large, ply, key,
                      until):
         """Replay the proof against every legal reply; timeout raises SearchTimeout."""
@@ -2661,8 +2666,8 @@ def _make_engine(tables, live, start_counts, config):
 
     def search_root(our_small, our_medium, our_large, their_small, their_medium, their_large, ply, start_time,
                     time_stop, time_new_iter, node_limit, max_depth, draw_value, fault_nodes,
-                    fault_type=RuntimeError):
-        """Run root tactics, iterative deepening, and enabled proof searches."""
+                    fault_type=RuntimeError, trap_ok=True):
+        """Run root tactics, search, win proof, trap search, and veto."""
         nonlocal node_budget, nodes_done, deadline, node_cap, root_ply, draw_score, fault_at, fault_error, \
             cuts, first_cuts, lowest_ply
         node_budget = 64
@@ -2763,12 +2768,16 @@ def _make_engine(tables, live, start_counts, config):
         depth = 1
         prove_on = use_prove and node_limit <= 0 and max_depth >= 100 and prove_min_ply <= ply <= 97
         veto_on = use_veto and node_limit <= 0 and max_depth >= 100 and veto_min_ply <= ply <= 96
-        # The prover and the veto run after the search, in time taken from it.
+        # The prover, the trap step and the veto run after the search, in time taken from it.
         reserved = 0.0
         if prove_on:
             reserved += prove_share * time_stop
         if veto_on:
             reserved += veto_share * time_stop
+        # Reserve 14% when the trap step is eligible.
+        trap_on = trap_ok and use_trap and node_limit <= 0 and max_depth >= 100 and trap_min_ply <= ply <= 95
+        if trap_on:
+            reserved += trap_share * time_stop
         if reserved:
             deadline -= reserved
             time_new_iter -= reserved
@@ -2833,7 +2842,7 @@ def _make_engine(tables, live, start_counts, config):
                                                           new_medium, new_large, child_depth, -alpha_rep - 1,
                                                           -alpha_rep, child_ply, child_key)
                                     if alpha_rep < score < beta_rep:
-                                        # A fail-high above the mate band already proves a win
+                                        # A fail-high above the mate band already proves a win: keep it.
                                         if score > MATE_BAND:
                                             pending_move = move
                                             pending_score = score
@@ -2934,6 +2943,78 @@ def _make_engine(tables, live, start_counts, config):
                             best_score = WIN_SCORE - ply - 3
                         else:
                             info["pf_rejected"] = True
+                # Count hidden losing replies before vetoing.
+                if trap_on and kind != "proof" and not partial and len(moves) > 1 \
+                        and trap_lo <= best_score <= trap_hi and done_depth - 1 - trap_less >= 1:
+                    now = _clock()
+                    trap_end = min(now + trap_share * time_stop,
+                                   end_time - (veto_share * time_stop if veto_on else 0.0))
+                    trap_threshold = best_score - trap_margin
+                    trap_depth = done_depth - 1 - trap_less
+                    trap_moves = []
+                    saved_deadline = deadline
+                    deadline = now + 0.4 * (trap_end - now)
+                    try:
+                        for move in moves:
+                            if move == best_move:
+                                continue
+                            if len(trap_moves) >= trap_cands:
+                                break
+                            child_key = root_key ^ key_change[move]
+                            if played_positions.get(child_key, 0):
+                                continue
+                            new_small, new_medium, new_large = apply_move(move, our_small, our_medium,
+                                                                          our_large)
+                            LAST_MOVE[ply] = move
+                            score = -(frontier_node if trap_depth == 1
+                                      else alpha_beta)(their_small, their_medium, their_large, new_small,
+                                                       new_medium, new_large, trap_depth, -trap_threshold,
+                                                       1 - trap_threshold, child_ply, child_key)
+                            if trap_threshold <= score < MATE_BAND:
+                                trap_moves.append(move)
+                    except SearchTimeout:
+                        pass
+                    deadline = saved_deadline
+                    info["trap_cands"] = len(trap_moves)
+                    info["trap_s"] = _clock() - now
+                    if trap_moves:
+                        trap_counts = []
+                        try:
+                            for move in [best_move] + trap_moves:
+                                new_small, new_medium, \
+                                    new_large = apply_move(move, our_small, our_medium, our_large)
+                                winning_reply, replies, \
+                                    _ = classify_root_moves(their_small, their_medium, their_large, new_small,
+                                                            new_medium, new_large, child_ply)
+                                if winning_reply >= 0:
+                                    trap_counts.append(-1)
+                                    continue
+                                count = 0
+                                for reply in replies:
+                                    if _clock() >= trap_end:
+                                        raise SearchTimeout
+                                    reply_small, reply_medium, \
+                                        reply_large = apply_move(reply, their_small, their_medium,
+                                                                 their_large)
+                                    proof_number, _, _, trap_nodes, \
+                                        _ = prove_win(new_small, new_medium, new_large, reply_small,
+                                                      reply_medium, reply_large, ply + 2, trap_end, trap_cap,
+                                                      prove_horizon)
+                                    info["trap_nodes"] = info.get("trap_nodes", 0) + trap_nodes
+                                    if proof_number == 0:
+                                        count += 1
+                                trap_counts.append(count)
+                        except SearchTimeout:
+                            pass
+                        info["trap_counts"] = tuple(trap_counts)
+                        info["trap_s"] = _clock() - now
+                        if len(trap_counts) > 1 and trap_counts[0] >= 0:
+                            best_count = max(trap_counts[1:])
+                            if best_count - trap_counts[0] >= trap_gain:
+                                trap_move = trap_moves[trap_counts.index(best_count, 1) - 1]
+                                info["trap"] = (best_move, trap_move, trap_counts[0], best_count)
+                                best_move = trap_move
+                                best_score = trap_threshold
                 # Veto: if they have a forced win after our move, play the next move that is not refuted.
                 if veto_on and kind != "proof":
                     veto_order = [best_move] + [move for move in moves if move != best_move]
@@ -3029,7 +3110,7 @@ class StudentAgent(Agent):
         """Switches, test hooks and state. The board tables are built once here."""
         super().__init__()
         self.name = "StudentAgent"
-        # Time budget and test hooks (this version's values).
+        # Time budget and test hooks (submission values).
         self.time_stop = 1.75           # stop the search this many seconds after the call
         self.time_new_iter = 1.73       # start a new depth only before this
         self.time_hard = 1.95           # time_stop <= max(0.5, this - 2 x _overrun), see _choose_move
@@ -3054,7 +3135,7 @@ class StudentAgent(Agent):
         self.threat_penalty = _THREAT_PENALTY  # unanswered threat at the horizon, points
         self.rep_penalty = _REP_PENALTY  # per earlier visit of a root position, points
         self.lmp_limits = (0, 4, 7, 12)  # quiet moves kept, by remaining depth
-        # Selective search switches (the defaults are this version's setting).
+        # Selective search switches (the defaults are the submitted setting).
         self.rfp_margins = (-1, 10, 30, 30)  # reverse futility margin by depth, points; -1 off
         self.rfp_safe = False           # no reverse futility while they have a fork square
         self.fut_margins = (0, 0, 0, 0)  # parent futility margin by depth, points; 0 off
@@ -3092,7 +3173,6 @@ class StudentAgent(Agent):
         self.smother = _SMOTHER         # smother score by tempo stock
         self.kill_sets = _KILL_SETS     # kill-set term, points
         self.e4b = 40                   # fortress weight in points, replaces the table value
-        # Reserve 10% for wins and 12% for vetoes.
         self.use_prove = True           # win prover at the root, after the search
         self.prove_share = 0.10         # ... with this share of time_stop
         self.prove_horizon = 16         # ... for a win within this many plies
@@ -3102,6 +3182,17 @@ class StudentAgent(Agent):
         self.veto_horizon = 16          # ... within this many plies
         self.veto_min_ply = 7           # ... from this ply on
         self.veto_moves = 8             # ... testing at most this many moves
+        self.use_trap = True            # trap step: a near-best move with more hidden losing replies
+        self.trap_share = 0.14          # ... with this share of time_stop
+        self.trap_margin = 15           # points a trap move may be below the best move
+        self.trap_cands = 3             # moves compared with the best move
+        self.trap_less = 2              # plies shallower than the finished depth
+        self.trap_cap = 60              # prover nodes per reply
+        self.trap_gain = 1              # extra losing replies needed to switch
+        self.trap_min_ply = 8           # from this ply on
+        self.trap_lo = -100             # only while the best score is in [trap_lo, trap_hi] points
+        self.trap_hi = 300
+        self.trap_fast = 1.0            # only if their median move time (last 9) is below this; 0 always
         self.pf_quiet = 6               # proof search: first proof number of a quiet move
         self.pf_qdn = 8                 # proof search: disproof number for pending quiet moves
         self.pf_eps = 1                 # proof search: threshold slack
@@ -3119,6 +3210,9 @@ class StudentAgent(Agent):
         self.last_info = {}             # diagnostics of the last search
 
         self._turns = 0                 # steps taken this game
+        self._last_return = None        # clock when our last step returned
+        self._last_gap = None           # elapsed time since our previous return
+        self._gap_history = []          # observed gaps in this game
         self._placed = 0                # pieces on the board at the last step
         self._time_stop_used = None     # stop time of this step's search
         self._overrun = 0.0             # worst recent overrun past the stop time, slowly forgotten
@@ -3151,10 +3245,14 @@ class StudentAgent(Agent):
                   "kill_sets": self.kill_sets, "use_prove": self.use_prove, "prove_share": self.prove_share,
                   "prove_horizon": self.prove_horizon, "prove_min_ply": self.prove_min_ply,
                   "use_veto": self.use_veto, "veto_share": self.veto_share, "veto_horizon": self.veto_horizon,
-                  "veto_min_ply": self.veto_min_ply, "veto_moves": self.veto_moves, "pf_quiet": self.pf_quiet,
-                  "pf_qdn": self.pf_qdn, "pf_eps": self.pf_eps, "pf_cap": self.pf_cap,
-                  "pf_init": self.pf_init, "pf_dinit": self.pf_dinit, "pf_qdiv": self.pf_qdiv,
-                  "use_qfork": self.use_qfork, "pf_qstep": self.pf_qstep, "pf_t1": self.pf_t1}
+                  "veto_min_ply": self.veto_min_ply, "veto_moves": self.veto_moves, "use_trap": self.use_trap,
+                  "trap_share": self.trap_share, "trap_margin": self.trap_margin,
+                  "trap_cands": self.trap_cands, "trap_less": self.trap_less, "trap_cap": self.trap_cap,
+                  "trap_gain": self.trap_gain, "trap_min_ply": self.trap_min_ply, "trap_lo": self.trap_lo,
+                  "trap_hi": self.trap_hi, "pf_quiet": self.pf_quiet, "pf_qdn": self.pf_qdn,
+                  "pf_eps": self.pf_eps, "pf_cap": self.pf_cap, "pf_init": self.pf_init,
+                  "pf_dinit": self.pf_dinit, "pf_qdiv": self.pf_qdiv, "use_qfork": self.use_qfork,
+                  "pf_qstep": self.pf_qstep, "pf_t1": self.pf_t1}
         config.update((name, getattr(self, name)) for name in _SWITCHES)
         return config
 
@@ -3169,7 +3267,9 @@ class StudentAgent(Agent):
                       self.prove_share, self.prove_horizon, self.prove_min_ply, self.use_veto,
                       self.veto_share, self.veto_horizon, self.veto_min_ply, self.veto_moves, self.pf_quiet,
                       self.pf_qdn, self.pf_eps, self.pf_cap, self.pf_init, self.pf_dinit, self.pf_qdiv,
-                      self.use_qfork, self.pf_qstep, self.pf_t1)
+                      self.use_qfork, self.pf_qstep, self.pf_t1, self.use_trap, self.trap_share,
+                      self.trap_margin, self.trap_cands, self.trap_less, self.trap_cap, self.trap_gain,
+                      self.trap_min_ply, self.trap_lo, self.trap_hi)
         if engine_key != self._engine_key:
             live = self._live.get(free)
             if live is None:
@@ -3209,6 +3309,10 @@ class StudentAgent(Agent):
         if placed < self._placed or (placed <= 1 and self._turns > 1):
             self._turns = 1
             self._engine_key = None
+        if self._turns == 1:
+            self._gap_history = []
+        elif self._last_gap is not None:
+            self._gap_history.append(self._last_gap)
         self._placed = placed
         # The ply comes from the step count; only an impossible value is corrected.
         ply = 2 * (self._turns - 1) + player - 1
@@ -3228,7 +3332,7 @@ class StudentAgent(Agent):
         time_stop = self.time_stop
         time_new_iter = self.time_new_iter
         if time_stop <= self.time_hard:
-            # Shorten the 1.75-second budget after overruns.
+            # Shorten the budget after recent overruns.
             limit = self.time_hard - 2.0 * self._overrun
             if limit < 0.5:
                 limit = 0.5
@@ -3236,11 +3340,17 @@ class StudentAgent(Agent):
                 time_new_iter -= time_stop - limit
                 time_stop = limit
         self._time_stop_used = time_stop
+        gaps = sorted(self._gap_history[-9:])
+        opponent_time = gaps[len(gaps) // 2] if gaps else None
+        # Require three samples and a recent median under one second.
+        trap_ok = self.trap_fast <= 0 or (len(gaps) >= 3 and opponent_time < self.trap_fast)
         code, info = engine["search_root"](our_small, our_medium, our_large, their_small, their_medium,
                                            their_large, ply, start_time, time_stop, time_new_iter,
                                            self.node_limit, self.max_depth,
                                            -contempt if player == 1 else contempt, self.fault_raise_at,
-                                           self.fault_exception)
+                                           self.fault_exception, trap_ok)
+        info["opp_t"] = opponent_time
+        info["trap_ok"] = trap_ok
         self.last_info = info
         if self.fault_corrupt:
             return Move((0, 0), (0, 0), 2)
@@ -3369,6 +3479,7 @@ class StudentAgent(Agent):
     def step(self, board, reserves, player, opponent):
         """Choose a move and use a fallback after an engine failure."""
         start_time = _clock()
+        self._last_gap = None if self._last_return is None else start_time - self._last_return
         self._turns += 1
         gc.disable()
         self._time_stop_used = None
@@ -3407,4 +3518,5 @@ class StudentAgent(Agent):
                 decayed = self._overrun * 0.97
                 self._overrun = overrun if overrun > decayed else decayed
             gc.enable()
+            self._last_return = _clock()
         return move
