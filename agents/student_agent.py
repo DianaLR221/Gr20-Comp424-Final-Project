@@ -1,4 +1,4 @@
-"""v3"""
+"""v3c"""
 import gc
 import math
 import time
@@ -25,7 +25,6 @@ _TT_CAP = 600000
 _EVAL_CACHE_CAP = 1200000
 _QUIESCENCE_PLIES = 4
 _QUIESCENCE_PLY_GUARD = 40
-# Score spare moves and blocked fortress sets.
 _SMOTHER = (120, 60, 30, 15, 6)
 _KILL_SETS = 60
 
@@ -48,7 +47,6 @@ _WEIGHTS = (
 )
 
 # Weight tuning reference: https://github.com/AndyGrant/Ethereal/blob/master/src/tuner.c
-# Use fitted weights when a large starts missing.
 _WEIGHTS_L = (
     ('E1_open_two', 26, 25),
     ('E2_fork_square', -10, 43),
@@ -125,6 +123,7 @@ class _Tables:
             onAllLines[lineSet] = onAllLines[lineSet ^ ls1b] & self.line_masks[ls1b.bit_length() - 1]
         self.OFF_COMMON = [65535 ^ mask for mask in onAllLines]
 
+        # Move encoding reference: https://github.com/official-stockfish/Stockfish/blob/master/src/types.h
         # Move codes: 3 sizes x (reserve + 16 sources) x 16 destinations = 816.
         sizeMask, srcMask, destMask, xMask, kindMask = [0] * 816, [0] * 816, [0] * 816, [0] * 816, [0] * 816
         # Effect of a move on the key of a position, for both players.
@@ -176,6 +175,7 @@ class _Tables:
         self.BOARD = [{1 << src: byte_tables(272 * size + 16 * (src + 1)) for src in range(16)}
                       for size in range(3)]
 
+        # Search reference: https://github.com/AndyGrant/Ethereal/blob/master/src/search.c
         # Late move reductions: LMR[depth][i] = int(0.7844 + ln(depth) * ln(i) / 2.4696).
         logs = [0.0] + [math.log(i) for i in range(1, 200)]
         lmrRows = [[0] * 200]
@@ -279,6 +279,7 @@ class _LiveTables:
         self.BLOCKING_SETS = blockingSets
 
 
+# Alpha-beta reference (Knuth and Moore, 1975): https://doi.org/10.1016/0004-3702(75)90019-3
 def _make_engine(tables, live, start_counts, config):
     """Build search functions and tables for one game setup."""
     BC, NOT, BITS, LS1, LS2, OFF_COMMON = tables.BC, tables.NOT, tables.BITS, tables.LS1, tables.LS2, \
@@ -435,6 +436,7 @@ def _make_engine(tables, live, start_counts, config):
     proof_table = PROOF_TABLES[0]
     proof_limit = 100
 
+    # Time management reference: https://github.com/official-stockfish/Stockfish/blob/master/src/timeman.cpp
     def check_time():
         """Every 64 nodes: stop at the deadline or node cap; early in a step, clear tables past their cap."""
         nonlocal node_budget, nodes_done
@@ -769,6 +771,7 @@ def _make_engine(tables, live, start_counts, config):
         return [size_base + src_offset + dest.bit_length() - 1 for dest in BITS[dest_cells]
                 if not WIN[their_tops_lifted ^ dest if dest & their_tops_lifted else their_tops_lifted]]
 
+    # Killer move reference (Akl and Newborn, 1977): https://doi.org/10.1145/800179.810240
     def killer_is_legal(move, our_small, our_medium, our_large, our_medium_tops, our_small_tops,
                         large_targets, medium_targets, small_targets, their_win_cells):
         """True if a killer from another position is legal here. A source on their win cells is refused."""
@@ -783,6 +786,7 @@ def _make_engine(tables, live, start_counts, config):
                 and (src & our_medium_tops if src else BC[our_medium] < start_medium)
         return MDST[move] & small_targets and (src & our_small_tops if src else BC[our_small] < start_small)
 
+    # History heuristic reference (Schaeffer, 1989): https://doi.org/10.1109/34.42858
     def update_history(history, move, depth, tried):
         """History with gravity: the cutoff move gains a bonus, the moves tried before it lose one."""
         bonus = HISTORY_BONUS[depth]
@@ -965,7 +969,7 @@ def _make_engine(tables, live, start_counts, config):
                                                our_medium_tops, our_small_tops, their_medium_tops,
                                                their_small_tops)
                 penalty = THREAT_PENALTY
-        # Static evaluation (features E1-E12) from our side.
+        # Static evaluation (features E1-E12), from our side.
         bit_count = BC
         n_our_small = bit_count[our_small]
         n_our_medium = bit_count[our_medium]
@@ -1679,7 +1683,7 @@ def _make_engine(tables, live, start_counts, config):
                           if shared else best_score, best_move)
         return best_score
 
-    # Search reference: https://github.com/AndyGrant/Ethereal/blob/master/src/search.c
+    # Transposition table reference: https://github.com/official-stockfish/Stockfish/blob/master/src/tt.cpp
     def alpha_beta(our_small, our_medium, our_large, their_small, their_medium, their_large, depth, alpha,
                    beta, ply, key):
         """Search with alpha-beta, move ordering, and enabled reductions."""
@@ -2047,7 +2051,6 @@ def _make_engine(tables, live, start_counts, config):
                           if shared else best_score, best_move)
         return best_score
 
-    # Proof-number search reference: https://github.com/nelhage/ultimattt/blob/master/src/lib/prove/dfpn.rs
     def check_proof_time():
         """Every 32 prover nodes: stop at the prover deadline, node cap or table cap."""
         nonlocal proof_budget, proof_nodes
@@ -2058,6 +2061,7 @@ def _make_engine(tables, live, start_counts, config):
         if not proof_nodes & 1023 and sum(map(len, proof_table)) > PROOF_CAP:
             raise SearchTimeout
 
+    # Proof-number search reference: https://github.com/nelhage/ultimattt/blob/master/src/lib/prove/dfpn.rs
     def proof_attack(our_small, our_medium, our_large, their_small, their_medium, their_large, ply, key, node,
                      proof_threshold, disproof_threshold):
         """Proof-number search, attacker to move (OR node). node = [pn, dn, children, move, pending]."""
@@ -2516,7 +2520,8 @@ def _make_engine(tables, live, start_counts, config):
         proof_cap = cap
         proof_nodes = 0
         proof_budget = 32
-        proof_limit = min(ply + horizon, 100) + 1
+        # Stop proof search at the 100-ply cap.
+        proof_limit = min(ply + horizon, 99) + 1
         key = position_key(our_small, our_medium, our_large, their_small, their_medium, their_large, ply)
         root_node = [1, 1, None, -1, False]
         proof_table[ply][key] = root_node
@@ -2529,6 +2534,7 @@ def _make_engine(tables, live, start_counts, config):
         return root_node[0], root_node[1], root_node[3], proof_nodes + 32 \
             - proof_budget, sum(map(len, proof_table))
 
+    # Verify every legal defensive reply.
     def verify_proof(our_small, our_medium, our_large, their_small, their_medium, their_large, ply, key,
                      until):
         """Replay the proof against every legal reply; timeout raises SearchTimeout."""
@@ -2827,7 +2833,7 @@ def _make_engine(tables, live, start_counts, config):
                                                           new_medium, new_large, child_depth, -alpha_rep - 1,
                                                           -alpha_rep, child_ply, child_key)
                                     if alpha_rep < score < beta_rep:
-                                        # A fail-high above the mate band already proves a win: keep it.
+                                        # A fail-high above the mate band already proves a win
                                         if score > MATE_BAND:
                                             pending_move = move
                                             pending_score = score
@@ -2932,28 +2938,37 @@ def _make_engine(tables, live, start_counts, config):
                 if veto_on and kind != "proof":
                     veto_order = [best_move] + [move for move in moves if move != best_move]
                     refuted = 0
-                    for move in veto_order[:veto_moves]:
-                        now = _clock()
-                        if now >= end_time:
-                            break
-                        new_small, new_medium, new_large = apply_move(move, our_small, our_medium, our_large)
-                        child_key = root_key ^ key_change[move]
-                        until = min(now + (end_time - now) * (0.6 if refuted else 1.0), end_time)
-                        proof_number, _, _, count, _ = prove_win(their_small, their_medium, their_large,
-                                                                 new_small, new_medium, new_large, child_ply,
-                                                                 until, 1 << 60, veto_horizon)
-                        info["veto_nodes"] = info.get("veto_nodes", 0) + count
-                        if proof_number == 0 \
-                                and verify_proof(their_small, their_medium, their_large, new_small,
-                                                 new_medium, new_large, child_ply, child_key, end_time):
+                    claim_pending = False
+                    try:
+                        for move in veto_order[:veto_moves]:
+                            now = _clock()
+                            if now >= end_time:
+                                break
+                            new_small, new_medium, new_large = apply_move(move, our_small, our_medium,
+                                                                          our_large)
+                            child_key = root_key ^ key_change[move]
+                            until = min(now + (end_time - now) * (0.6 if refuted else 1.0), end_time)
+                            proof_number, _, _, count, _ = prove_win(their_small, their_medium, their_large,
+                                                                     new_small, new_medium, new_large,
+                                                                     child_ply, until, 1 << 60, veto_horizon)
+                            info["veto_nodes"] = info.get("veto_nodes", 0) + count
+                            if proof_number:
+                                break
+                            claim_pending = True
+                            proof_ok = verify_proof(their_small, their_medium, their_large, new_small,
+                                                    new_medium, new_large, child_ply, child_key, end_time)
+                            claim_pending = False
+                            if not proof_ok:
+                                break
                             refuted += 1
-                            continue
-                        if refuted:
-                            info["vetoed"] = refuted
-                            info["veto_from"] = best_move
-                            best_move = move
-                            best_score = last_scores.get(move, best_score)
-                        break
+                    except SearchTimeout:
+                        if claim_pending:
+                            refuted += 1
+                    if 0 < refuted < len(veto_order):
+                        info["vetoed"] = refuted
+                        info["veto_from"] = best_move
+                        best_move = veto_order[refuted]
+                        best_score = last_scores.get(best_move, best_score)
             except SearchTimeout:
                 pass
             except (MemoryError, SystemError):
@@ -3015,8 +3030,9 @@ class StudentAgent(Agent):
         super().__init__()
         self.name = "StudentAgent"
         # Time budget and test hooks (this version's values).
-        self.time_stop = 1.50           # stop the search this many seconds after the call
-        self.time_new_iter = 1.48       # start a new depth only before this
+        self.time_stop = 1.75           # stop the search this many seconds after the call
+        self.time_new_iter = 1.73       # start a new depth only before this
+        self.time_hard = 1.95           # time_stop <= max(0.5, this - 2 x _overrun), see _choose_move
         self.node_limit = 0             # > 0: stop after about this many nodes (tests)
         self.max_depth = 100            # depth limit
         self.use_tt = True              # transposition table
@@ -3037,7 +3053,6 @@ class StudentAgent(Agent):
         self.contempt = _CONTEMPT       # draw score at the ply cap, points
         self.threat_penalty = _THREAT_PENALTY  # unanswered threat at the horizon, points
         self.rep_penalty = _REP_PENALTY  # per earlier visit of a root position, points
-        # Limit quiet moves and prune clearly high evaluations.
         self.lmp_limits = (0, 4, 7, 12)  # quiet moves kept, by remaining depth
         # Selective search switches (the defaults are this version's setting).
         self.rfp_margins = (-1, 10, 30, 30)  # reverse futility margin by depth, points; -1 off
@@ -3076,15 +3091,14 @@ class StudentAgent(Agent):
         self.use_smother = True         # smother and kill-set terms (three larges each)
         self.smother = _SMOTHER         # smother score by tempo stock
         self.kill_sets = _KILL_SETS     # kill-set term, points
-        # Score a fortress at 40 points.
         self.e4b = 40                   # fortress weight in points, replaces the table value
-        # Win proof and veto default to off.
-        self.use_prove = False          # win prover at the root, after the search
-        self.prove_share = 0.15         # ... with this share of time_stop
+        # Reserve 10% for wins and 12% for vetoes.
+        self.use_prove = True           # win prover at the root, after the search
+        self.prove_share = 0.10         # ... with this share of time_stop
         self.prove_horizon = 16         # ... for a win within this many plies
         self.prove_min_ply = 8          # ... from this ply on
-        self.use_veto = False           # veto: prove their win after our chosen move
-        self.veto_share = 0.05          # ... with this share of time_stop
+        self.use_veto = True            # veto: prove their win after our chosen move
+        self.veto_share = 0.12          # ... with this share of time_stop
         self.veto_horizon = 16          # ... within this many plies
         self.veto_min_ply = 7           # ... from this ply on
         self.veto_moves = 8             # ... testing at most this many moves
@@ -3106,6 +3120,8 @@ class StudentAgent(Agent):
 
         self._turns = 0                 # steps taken this game
         self._placed = 0                # pieces on the board at the last step
+        self._time_stop_used = None     # stop time of this step's search
+        self._overrun = 0.0             # worst recent overrun past the stop time, slowly forgotten
         self._tables = _Tables()        # board tables, built once
         self._live = {}                 # free mask -> _LiveTables
         self._engine = None             # engine for the current setup
@@ -3209,8 +3225,19 @@ class StudentAgent(Agent):
             their_small, their_medium, their_large, our_small, our_medium, our_large = planes[:6]
         # Only player 1 can be to move at ply 100, so the draw has one score per seat.
         contempt = self.contempt * _UNIT
+        time_stop = self.time_stop
+        time_new_iter = self.time_new_iter
+        if time_stop <= self.time_hard:
+            # Shorten the 1.75-second budget after overruns.
+            limit = self.time_hard - 2.0 * self._overrun
+            if limit < 0.5:
+                limit = 0.5
+            if limit < time_stop:
+                time_new_iter -= time_stop - limit
+                time_stop = limit
+        self._time_stop_used = time_stop
         code, info = engine["search_root"](our_small, our_medium, our_large, their_small, their_medium,
-                                           their_large, ply, start_time, self.time_stop, self.time_new_iter,
+                                           their_large, ply, start_time, time_stop, time_new_iter,
                                            self.node_limit, self.max_depth,
                                            -contempt if player == 1 else contempt, self.fault_raise_at,
                                            self.fault_exception)
@@ -3338,11 +3365,13 @@ class StudentAgent(Agent):
             pass
         return best_move
 
+    # The garbage collector is off during a step. Reference: https://docs.python.org/3.11/library/gc.html
     def step(self, board, reserves, player, opponent):
         """Choose a move and use a fallback after an engine failure."""
         start_time = _clock()
         self._turns += 1
         gc.disable()
+        self._time_stop_used = None
         move = None
         first_move = None
         try:
@@ -3372,5 +3401,10 @@ class StudentAgent(Agent):
                 if move is None:
                     move = get_valid_moves(board, reserves, player)[0]
         finally:
+            time_stop_used = self._time_stop_used
+            if time_stop_used is not None:
+                overrun = _clock() - start_time - time_stop_used
+                decayed = self._overrun * 0.97
+                self._overrun = overrun if overrun > decayed else decayed
             gc.enable()
         return move
