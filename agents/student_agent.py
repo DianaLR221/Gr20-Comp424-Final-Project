@@ -1,4 +1,4 @@
-"""v1"""
+"""v2"""
 import gc
 import math
 import time
@@ -22,11 +22,13 @@ _THREAT_PENALTY = 40
 _CONTEMPT = 10
 _REP_PENALTY = 10
 _TT_CAP = 600000
+# Hash table reference: https://github.com/AndyGrant/Ethereal/blob/master/src/transposition.c
+# Cache quiet evaluations.
+_EVAL_CACHE_CAP = 600000
 _QUIESCENCE_PLIES = 4
 _QUIESCENCE_PLY_GUARD = 40
 
 # Tapered evaluation reference: https://github.com/AndyGrant/Ethereal/blob/master/src/evaluate.c
-# Early and late weights: 14 rows for the 12 feature families E1-E12.
 _WEIGHTS = (
     ("E1_open_two", 128, 128),
     ("E2_fork_square", 400, 400),
@@ -62,10 +64,13 @@ class _Tables:
             occupCount += (boardConfigs >> i) & 1
         self.np_masks = boardConfigs
         self.np_bc = occupCount
+        # One shared int object per value: the tables hold no ints of their own.
+        self.np_ints = np.empty(65536, dtype=object)
+        self.np_ints[:] = list(range(65536))
         self.BC = occupCount.tolist()
-        self.NOT = (65535 ^ boardConfigs).tolist()
+        self.NOT = self.np_ints[65535 ^ boardConfigs].tolist()
 
-        bitObjects = {1 << i: 1 << i for i in range(16)}
+        bitObjects = {1 << i: self.np_ints[1 << i] for i in range(16)}
         # Each board configuration mask and its occupied cells.
         cellConfig = [()] * 65536
         for mask in range(1, 65536):
@@ -87,9 +92,15 @@ class _Tables:
             on2Lines[lineSet] = on2Lines[remaining] | (onLine[remaining] & lowestCells)
         self.LS1 = onLine
         self.LS2 = on2Lines
+        # Cells on every line of a set; OFF_COMMON holds the other cells.
+        onAllLines = [65535] * 1024
+        for lineSet in range(1, 1024):
+            ls1b = lineSet & -lineSet
+            onAllLines[lineSet] = onAllLines[lineSet ^ ls1b] & self.line_masks[ls1b.bit_length() - 1]
+        self.OFF_COMMON = [65535 ^ mask for mask in onAllLines]
 
         # Move codes: 3 sizes x (reserve + 16 sources) x 16 destinations = 816.
-        sizeMask, srcMask, destMask, xMask = [0] * 816, [0] * 816, [0] * 816, [0] * 816
+        sizeMask, srcMask, destMask, xMask, kindMask = [0] * 816, [0] * 816, [0] * 816, [0] * 816, [0] * 816
         # Effect of a move on the key of a position, for both players.
         keyChange = [[0] * 816, [0] * 816]
         # Turn a move into the referee's format: (source cell, destination cell, size).
@@ -107,11 +118,14 @@ class _Tables:
                     destMask[code] = destCellMask
                     # Take the piece off the old cell and put it on the new cell.
                     xMask[code] = srcCellMask ^ destCellMask
+                    # Move kind: 0 for a board move, size + 1 for a placement.
+                    kindMask[code] = 0 if srcCellMask else size + 1
                     # The key holds the 3 size planes of player 1, then the 3 of player 2.
                     keyChange[0][code] = (srcCellMask ^ destCellMask) << (16 * size)
                     keyChange[1][code] = (srcCellMask ^ destCellMask) << (16 * (size + 3))
                     decode[code] = (None if src < 0 else (src // 4, src % 4), (dest // 4, dest % 4), size)
         self.MSZ, self.MSRC, self.MDST, self.MX, self.XK = sizeMask, srcMask, destMask, xMask, keyChange
+        self.MKIND = kindMask
         self.DECODE = decode
 
         # Move lists by destination mask, split into two bytes: two lookups per list.
@@ -191,12 +205,13 @@ class _LiveTables:
         # Store the arrays as lists.
         self.LIVE = live
         self.NLIVE = bin(live).count("1")
-        self.COMPLETE = complete.tolist()
+        sharedInts = tables.np_ints
+        self.COMPLETE = sharedInts[complete].tolist()
         self.WIN = win.tolist()
-        self.L2 = lHas2.tolist()
-        self.L3 = lHas3.tolist()
+        self.L2 = sharedInts[lHas2].tolist()
+        self.L3 = sharedInts[lHas3].tolist()
         # Live lines with no cell of the mask.
-        self.NOTOUCH = (live ^ touch).tolist()
+        self.NOTOUCH = sharedInts[live ^ touch].tolist()
         # How many live lines have a cell of the mask.
         self.TC = occupCount[touch].tolist()
         self.LOF = live1cell
@@ -209,7 +224,10 @@ class _LiveTables:
         self.VM = (3 * valSum).tolist()
         self.VL = (6 * valSum).tolist()
         # The free cells outside the mask.
-        self.FN = (free & (65535 ^ boardConfig)).tolist()
+        self.FN = sharedInts[free & (65535 ^ boardConfig)].tolist()
+        # How many free cells are outside the mask, and how many live lines have 3 cells of it.
+        self.FREE_COUNT = occupCount[free & (65535 ^ boardConfig)].tolist()
+        self.THREE_COUNT = occupCount[lHas3].tolist()
         # Rough move prior: larger pieces on busier cells first, placements before board moves.
         priority = [0] * 816
         for code in range(816):
@@ -221,8 +239,9 @@ class _LiveTables:
 
 def _make_engine(tables, live, start_counts, config):
     """Build search functions and tables for one game setup."""
-    BC, NOT, BITS, LS1, LS2 = tables.BC, tables.NOT, tables.BITS, tables.LS1, tables.LS2
-    MSZ, MSRC, MDST, MX, XK = tables.MSZ, tables.MSRC, tables.MDST, tables.MX, tables.XK
+    BC, NOT, BITS, LS1, LS2, OFF_COMMON = tables.BC, tables.NOT, tables.BITS, tables.LS1, tables.LS2, \
+        tables.OFF_COMMON
+    MSZ, MSRC, MDST, MX, XK, MKIND = tables.MSZ, tables.MSRC, tables.MDST, tables.MX, tables.XK, tables.MKIND
     PLACE_L, PLACE_M, PLACE_S = tables.PLACE[2], tables.PLACE[1], tables.PLACE[0]
     PLACE_L_LO, PLACE_L_HI = PLACE_L
     PLACE_M_LO, PLACE_M_HI = PLACE_M
@@ -231,7 +250,8 @@ def _make_engine(tables, live, start_counts, config):
     LMR, HISTORY_BONUS = tables.LMR, tables.HISTORY_BONUS
     COMPLETE, WIN, L2, L3 = live.COMPLETE, live.WIN, live.L2, live.L3
     NOTOUCH, TC, LOF, NLIVE = live.NOTOUCH, live.TC, live.LOF, live.NLIVE
-    VS, VM, VL, FN, PRIOR = live.VS, live.VM, live.VL, live.FN, live.PRIOR
+    VS, VM, VL, FN, PRIOR, FREE_COUNT, THREE_COUNT = live.VS, live.VM, live.VL, live.FN, live.PRIOR, \
+        live.FREE_COUNT, live.THREE_COUNT
     start_small, start_medium, start_large = start_counts
     # By count on the board: 1 if one is still in hand; for larges, the count plus that 1.
     SMALL_IN_HAND = [1 if count < start_small else 0 for count in range(17)]
@@ -240,6 +260,8 @@ def _make_engine(tables, live, start_counts, config):
 
     WIN_SCORE, INF, MATE_BAND = _WIN_SCORE, _INF, _MATE_BAND
     EVAL_CLIP = _EVAL_CLIP
+    NEG_CLIP = -_EVAL_CLIP
+    NEG_BAND = -_MATE_BAND
     THREAT_PENALTY = config["threat_penalty"] * _UNIT
     weights = config["weights"]
     WEIGHT_ROWS = [tuple(weight[1] * phase + weight[2] * (16 - phase) for weight in weights)
@@ -262,6 +284,10 @@ def _make_engine(tables, live, start_counts, config):
     repeat_penalty = config["rep_penalty"] * _UNIT
     played_positions = {}
 
+    CELL_INDEX = {1 << i: i for i in range(16)}
+    SOURCE_OFFSET = {1 << i: 16 * (i + 1) for i in range(16)}
+    NO_CACHE = {}
+    EVAL_CACHE = [{}, {}]
     node_budget = 64
     nodes_done = 0
     deadline = 0.0
@@ -282,9 +308,13 @@ def _make_engine(tables, live, start_counts, config):
         if _clock() > deadline or nodes_done >= node_cap:
             raise SearchTimeout
         # Trim early in a step only: freeing a full table can take long on a busy CPU.
-        if not nodes_done & 4095 and sum(map(len, TT)) > tt_cap and _clock() < deadline - 0.2:
-            for table in TT:
-                table.clear()
+        if not nodes_done & 4095 and _clock() < deadline - 0.2:
+            if sum(map(len, TT)) > tt_cap:
+                for table in TT:
+                    table.clear()
+            if len(EVAL_CACHE[0]) + len(EVAL_CACHE[1]) > _EVAL_CACHE_CAP:
+                EVAL_CACHE[0].clear()
+                EVAL_CACHE[1].clear()
         if fault_at and nodes_done >= fault_at:
             raise fault_error("fault injected into the search")
 
@@ -293,6 +323,14 @@ def _make_engine(tables, live, start_counts, config):
         """Check for a win in one move from a nonterminal position."""
         if BC[our_large] < start_large:
             return True
+        their_win_cells = COMPLETE[their_tops]
+        our_threes = L3[our_tops]
+        # A large off the common cells of our lines through dest wins by moving there.
+        good_movers = our_large & NOT[their_win_cells] if their_win_cells else our_large
+        if good_movers:
+            for dest in BITS[win_cells]:
+                if good_movers & OFF_COMMON[our_threes & LOF[dest]]:
+                    return True
         # A piece from the hand wins if it fits on a win cell.
         medium_blocked = our_large | their_large | our_medium | their_medium
         medium_targets = FN[medium_blocked]
@@ -305,8 +343,11 @@ def _make_engine(tables, live, start_counts, config):
             if small_win_cells and BC[our_small] < start_small:
                 return True
         our_medium_tops = our_medium & large_targets
-        their_win_cells = COMPLETE[their_tops]
+        not_their_win_cells = NOT[their_win_cells]
         no_medium = NOT[our_medium | their_medium]
+        our_on_ours = (our_large & (our_medium | (our_small & no_medium))) | (our_medium_tops & our_small)
+        our_on_theirs = (our_large & (their_medium | (their_small & no_medium))) \
+            | (our_medium_tops & their_small)
         for dest in BITS[win_cells]:
             # Board moves: the lift must not empty a cell of the new line or reveal their line.
             movers = our_large
@@ -314,16 +355,11 @@ def _make_engine(tables, live, start_counts, config):
                 movers |= our_medium_tops
                 if dest & small_win_cells:
                     movers |= our_small & medium_targets
-            for src in BITS[movers]:
-                if not WIN[(our_tops ^ src) | dest] \
-                        and not src \
-                        & ((our_large & (our_medium | (our_small & no_medium)))
-                           | (our_medium_tops & our_small)):
-                    continue
-                if src & their_win_cells \
-                        and src \
-                        & ((our_large & (their_medium | (their_small & no_medium)))
-                           | (our_medium_tops & their_small)):
+            good_movers = movers & OFF_COMMON[our_threes & LOF[dest]]
+            if good_movers & not_their_win_cells:
+                return True
+            for src in BITS[movers & (good_movers | our_on_ours)]:
+                if src & their_win_cells and src & our_on_theirs:
                     their_tops_after = their_tops | src
                     if dest & their_tops_after:
                         their_tops_after ^= dest
@@ -359,18 +395,15 @@ def _make_engine(tables, live, start_counts, config):
                         movers |= their_small_tops
                 their_on_theirs = (their_large & theirs_under_large) | (their_medium_tops & their_small)
                 their_on_ours = (their_large & ours_under_large) | (their_medium_tops & our_small)
-                extra_cells = 0
-                for src in BITS[movers]:
-                    if WIN[(their_tops if src & their_on_theirs else their_tops ^ src) | win_cells]:
-                        if src & their_on_ours:
-                            tops_after = our_tops | src
-                            if win_cells & tops_after:
-                                tops_after ^= win_cells
-                            if WIN[tops_after]:
-                                continue
-                            extra_cells |= src | LS1[LOF[src]]
-                        else:
-                            extra_cells |= src
+                completing_movers = movers & (OFF_COMMON[their_threes & LOF[win_cells]] | their_on_theirs)
+                extra_cells = completing_movers & NOT[their_on_ours]
+                for src in BITS[completing_movers & their_on_ours]:
+                    tops_after = our_tops | src
+                    if win_cells & tops_after:
+                        tops_after ^= win_cells
+                    if WIN[tops_after]:
+                        continue
+                    extra_cells |= src | LS1[LOF[src]]
                 if not extra_cells:
                     continue
                 relevant_here |= extra_cells
@@ -392,7 +425,7 @@ def _make_engine(tables, live, start_counts, config):
                                             our_large | dest, win_cells, their_tops_after, new_tops,
                                             new_large_targets)):
                     continue
-            cell = dest.bit_length() - 1
+            cell = CELL_INDEX[dest]
             if have_large:
                 yield 544 + cell
             for src in BITS[our_large]:
@@ -413,7 +446,7 @@ def _make_engine(tables, live, start_counts, config):
                                                 (our_tops if src & our_on_ours else our_tops ^ src) | dest,
                                                 targets_after_lift)):
                         continue
-                yield 544 + 16 * src.bit_length() + cell
+                yield 544 + SOURCE_OFFSET[src] + cell
             if dest & medium_targets:
                 if their_win_cells_after:
                     win_cells = their_win_cells_after & large_targets
@@ -442,7 +475,7 @@ def _make_engine(tables, live, start_counts, config):
                                                     (our_tops if src & our_on_ours else our_tops ^ src)
                                                     | dest, large_targets)):
                             continue
-                    yield 272 + 16 * src.bit_length() + cell
+                    yield 272 + SOURCE_OFFSET[src] + cell
                 # Smalls: nothing is under a small, and an empty cell covers nothing.
                 if dest & small_targets:
                     if their_win_cells_after:
@@ -465,7 +498,7 @@ def _make_engine(tables, live, start_counts, config):
                                                         win_cells, their_tops_after, (our_tops ^ src) | dest,
                                                         large_targets)):
                                 continue
-                        yield 16 * src.bit_length() + cell
+                        yield SOURCE_OFFSET[src] + cell
 
     def no_defence_score(our_small, our_medium, our_large, their_small, their_medium, their_large, ply):
         """Score a threatened position with no defence."""
@@ -531,8 +564,6 @@ def _make_engine(tables, live, start_counts, config):
             moves += source_tables[1][high_byte]
         return moves
 
-    # Search reference: https://github.com/AndyGrant/Ethereal/blob/master/src/search.c
-    # Try likely cutoffs first.
     def moves_to_cells(dest_cells, have_large, have_medium, have_small, our_large, our_medium_tops,
                        our_small_tops, large_targets, medium_targets, small_targets, our_on_theirs, pinned,
                        their_tops, history_key):
@@ -624,10 +655,69 @@ def _make_engine(tables, live, start_counts, config):
             value = history[tried_move]
             history[tried_move] = value - bonus - ((value - PRIOR[tried_move]) * bonus >> 14)
 
-    # Extend only valid defenses against a threat.
+    # Expand only defensive replies.
+    def quiescence_defences(our_small, our_medium, our_large, their_small, their_medium, their_large, depth,
+                            alpha, beta, ply, key, our_tops, their_tops, their_win_cells, large_targets,
+                            medium_targets, our_medium_tops, our_small_tops, their_medium_tops,
+                            their_small_tops):
+        """Threatened leaf node: search only the defences, within the quiescence limits."""
+        nonlocal node_budget
+        if use_mdp and (alpha <= NEG_BAND or beta >= MATE_BAND):
+            score = ply + 1 - WIN_SCORE
+            if alpha < score:
+                alpha = score
+            score = WIN_SCORE - ply - 2
+            if beta > score:
+                beta = score
+            if alpha >= beta:
+                return alpha
+        best_score = -INF
+        child_depth = depth - 1
+        child_ply = ply + 1
+        key_change = XK[ply & 1]
+        cached = (EVAL_CACHE[child_ply & 1] if child_ply <= 88 else NO_CACHE).get
+        for move \
+                in defences(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                            our_tops, their_tops, their_win_cells, large_targets, medium_targets,
+                            our_medium_tops, our_small_tops, their_medium_tops, their_small_tops):
+            child_key = key ^ key_change[move]
+            # A quiet child is evaluated here, from their side (the quiescence evaluation).
+            score = cached(child_key)
+            if score is None:
+                size = MSZ[move]
+                x_mask = MX[move]
+                if size == 2:
+                    score = -quiescence(their_small, their_medium, their_large, our_small, our_medium,
+                                        our_large ^ x_mask, child_depth, -beta, -alpha, child_ply, child_key)
+                elif size == 1:
+                    score = -quiescence(their_small, their_medium, their_large, our_small,
+                                        our_medium ^ x_mask, our_large, child_depth, -beta, -alpha, child_ply,
+                                        child_key)
+                else:
+                    score = -quiescence(their_small, their_medium, their_large, our_small ^ x_mask,
+                                        our_medium, our_large, child_depth, -beta, -alpha, child_ply,
+                                        child_key)
+            else:
+                node_budget -= 1
+                if not node_budget:
+                    check_time()
+                score = child_ply + 1 - WIN_SCORE if score == WIN_SCORE else -score
+            if score > best_score:
+                best_score = score
+                if score > alpha:
+                    if score >= beta and use_ab:
+                        break
+                    if use_ab:
+                        alpha = score
+        if best_score == -INF:
+            return no_defence_score(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                                    ply)
+        return best_score
+
     def quiescence(our_small, our_medium, our_large, their_small, their_medium, their_large, depth, alpha,
-                   beta, ply):
-        """Leaf node (depth <= 0): static evaluation when quiet; when threatened, search only the defences."""
+                   beta, ply, key):
+        """Leaf node (depth <= 0): static evaluation when quiet; when threatened, search only the defences.
+        Quiet scores up to ply 88 are cached in EVAL_CACHE (WIN_SCORE marks a win in one)."""
         nonlocal node_budget
         node_budget -= 1
         if not node_budget:
@@ -652,52 +742,19 @@ def _make_engine(tables, live, start_counts, config):
             if win_cells \
                     and can_win_now(our_small, our_medium, our_large, their_small, their_medium, their_large,
                                     win_cells, our_tops, their_tops, large_targets):
+                if ply <= 88:
+                    EVAL_CACHE[ply & 1][key] = WIN_SCORE
                 return WIN_SCORE - ply - 1
             win_cells = their_win_cells & large_targets
             if win_cells and ply < 99 \
                     and can_win_now(their_small, their_medium, their_large, our_small, our_medium, our_large,
                                     win_cells, their_tops, our_tops, large_targets):
                 if depth > quiescence_limit and ply - root_ply < quiescence_guard:
-                    if use_mdp:
-                        score = ply + 1 - WIN_SCORE
-                        if alpha < score:
-                            alpha = score
-                        score = WIN_SCORE - ply - 2
-                        if beta > score:
-                            beta = score
-                        if alpha >= beta:
-                            return alpha
-                    best_score = -INF
-                    child_depth = depth - 1
-                    child_ply = ply + 1
-                    for move \
-                            in defences(our_small, our_medium, our_large, their_small, their_medium,
-                                        their_large, our_tops, their_tops, their_win_cells, large_targets,
-                                        medium_targets, our_medium_tops, our_small_tops, their_medium_tops,
-                                        their_small_tops):
-                        size = MSZ[move]
-                        x_mask = MX[move]
-                        if size == 2:
-                            score = -quiescence(their_small, their_medium, their_large, our_small, our_medium,
-                                                our_large ^ x_mask, child_depth, -beta, -alpha, child_ply)
-                        elif size == 1:
-                            score = -quiescence(their_small, their_medium, their_large, our_small,
-                                                our_medium ^ x_mask, our_large, child_depth, -beta, -alpha,
-                                                child_ply)
-                        else:
-                            score = -quiescence(their_small, their_medium, their_large, our_small ^ x_mask,
-                                                our_medium, our_large, child_depth, -beta, -alpha, child_ply)
-                        if score > best_score:
-                            best_score = score
-                            if score > alpha:
-                                if score >= beta and use_ab:
-                                    break
-                                if use_ab:
-                                    alpha = score
-                    if best_score == -INF:
-                        return no_defence_score(our_small, our_medium, our_large, their_small, their_medium,
-                                                their_large, ply)
-                    return best_score
+                    return quiescence_defences(our_small, our_medium, our_large, their_small, their_medium,
+                                               their_large, depth, alpha, beta, ply, key, our_tops,
+                                               their_tops, their_win_cells, large_targets, medium_targets,
+                                               our_medium_tops, our_small_tops, their_medium_tops,
+                                               their_small_tops)
                 penalty = THREAT_PENALTY
         # Static evaluation (features E1-E12) from our side.
         bit_count = BC
@@ -725,7 +782,7 @@ def _make_engine(tables, live, start_counts, config):
         if their_win_cells:
             # Their threes (dead in a quiet position) and our tops pinned on their win cells.
             pins = their_win_cells & (our_large_on_theirs | (our_medium_tops & their_small))
-            dead_threes = -bit_count[L3[their_tops]]
+            dead_threes = -THREE_COUNT[their_tops]
             if pins:
                 dead_threes -= bit_count[pins]
                 pinned_term = bit_count[pins & our_medium_tops] + 2 * bit_count[pins & our_large]
@@ -736,7 +793,7 @@ def _make_engine(tables, live, start_counts, config):
             our_free_large &= NOT[their_win_cells]
         if our_win_cells:
             pins = our_win_cells & (their_large_on_ours | (their_medium_tops & our_small))
-            dead_threes += bit_count[L3[our_tops]]
+            dead_threes += THREE_COUNT[our_tops]
             if pins:
                 dead_threes += bit_count[pins]
                 pinned_term -= bit_count[pins & their_medium_tops] + 2 * bit_count[pins & their_large]
@@ -769,11 +826,11 @@ def _make_engine(tables, live, start_counts, config):
                  + w_free_large * (bit_count[our_free_large] - bit_count[their_free_large])
                  + w_mobility
                  * ((SMALL_IN_HAND[n_our_small] + bit_count[our_small_tops] - SMALL_IN_HAND[n_their_small]
-                     - bit_count[their_small_tops]) * bit_count[FN[medium_blocked | our_small | their_small]]
+                     - bit_count[their_small_tops]) * FREE_COUNT[medium_blocked | our_small | their_small]
                     + (MEDIUM_IN_HAND[n_our_medium] + bit_count[our_medium_tops]
                        - MEDIUM_IN_HAND[n_their_medium]
-                       - bit_count[their_medium_tops]) * bit_count[medium_targets]
-                    + (LARGE_SOURCES[n_our_large] - LARGE_SOURCES[n_their_large]) * bit_count[large_targets])
+                       - bit_count[their_medium_tops]) * FREE_COUNT[medium_blocked]
+                    + (LARGE_SOURCES[n_our_large] - LARGE_SOURCES[n_their_large]) * FREE_COUNT[large_blocked])
                  + w_pinned * pinned_term
                  + w_buried * (bit_count[our_small & their_tops] + 2 * bit_count[our_medium & their_tops]
                                - bit_count[their_small & our_tops] - 2 * bit_count[their_medium & our_tops])
@@ -794,22 +851,131 @@ def _make_engine(tables, live, start_counts, config):
             score = score * plies_left // 12 if score >= 0 else -(-score * plies_left // 12)
         score -= penalty
         if score > EVAL_CLIP:
-            return EVAL_CLIP
-        if score < -EVAL_CLIP:
-            return -EVAL_CLIP
+            score = EVAL_CLIP
+        elif score < -EVAL_CLIP:
+            score = -EVAL_CLIP
+        if not penalty and ply <= 88:
+            EVAL_CACHE[ply & 1][key] = score
         return score
 
-    # Alpha-beta reference (Knuth and Moore, 1975): https://doi.org/10.1016/0004-3702(75)90019-3
-    # Alpha-beta with a transposition table and LMR.
-    def alpha_beta(our_small, our_medium, our_large, their_small, their_medium, their_large, depth, alpha,
-                   beta, ply, key):
-        """Search with alpha-beta, move ordering, and enabled reductions."""
+    # Handle threatened internal nodes.
+    def threat_node(our_small, our_medium, our_large, their_small, their_medium, their_large, depth, alpha,
+                    beta, ply, key, entry, tt_move, our_tops, their_tops, their_win_cells, large_targets,
+                    medium_targets, our_medium_tops, our_small_tops, their_medium_tops, their_small_tops):
+        """Interior node where they threaten to win: search only the defences; extend a single defence."""
+        nonlocal node_budget
+        moves = list(defences(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                              our_tops, their_tops, their_win_cells, large_targets, medium_targets,
+                              our_medium_tops, our_small_tops, their_medium_tops, their_small_tops))
+        if not moves:
+            return no_defence_score(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                                    ply)
+        if tt_move >= 0 and moves[0] != tt_move and tt_move in moves:
+            moves.remove(tt_move)
+            moves.insert(0, tt_move)
+        child_depth = depth - 1
+        if use_ext and len(moves) == 1:
+            child_depth = depth
+        alpha_start = alpha
+        best_score = -INF
+        best_move = -1
+        child_ply = ply + 1
+        key_change = XK[ply & 1]
+        pvs_node = beta - alpha > 1 and use_pvs and use_ab
+        child_search = frontier_node if child_depth == 1 else alpha_beta
+        cached = (EVAL_CACHE[child_ply & 1] if child_ply <= 88 else NO_CACHE).get
+        move_number = 0
+        for move in moves:
+            move_number += 1
+            child_key = key ^ key_change[move]
+            if child_depth <= 0:
+                score = cached(child_key)
+                if score is not None:
+                    node_budget -= 1
+                    if not node_budget:
+                        check_time()
+                    score = child_ply + 1 - WIN_SCORE if score == WIN_SCORE else -score
+                    if score > best_score:
+                        best_score = score
+                        best_move = move
+                        if use_ab and score > alpha:
+                            alpha = score
+                            if score >= beta:
+                                break
+                    continue
+            size = MSZ[move]
+            x_mask = MX[move]
+            if size == 2:
+                new_small = our_small
+                new_medium = our_medium
+                new_large = our_large ^ x_mask
+            elif size == 1:
+                new_small = our_small
+                new_medium = our_medium ^ x_mask
+                new_large = our_large
+            else:
+                new_small = our_small ^ x_mask
+                new_medium = our_medium
+                new_large = our_large
+            if child_depth > 0:
+                if pvs_node and move_number > 1:
+                    score = -child_search(their_small, their_medium, their_large, new_small, new_medium,
+                                          new_large, child_depth, -alpha - 1, -alpha, child_ply, child_key)
+                    if alpha < score < beta:
+                        score = -child_search(their_small, their_medium, their_large, new_small, new_medium,
+                                              new_large, child_depth, -beta, -alpha, child_ply, child_key)
+                else:
+                    score = -child_search(their_small, their_medium, their_large, new_small, new_medium,
+                                          new_large, child_depth, -beta, -alpha, child_ply, child_key)
+            else:
+                score = -quiescence(their_small, their_medium, their_large, new_small, new_medium, new_large,
+                                    0, -beta, -alpha, child_ply, child_key)
+            if score > best_score:
+                best_score = score
+                best_move = move
+                if use_ab and score > alpha:
+                    alpha = score
+                    if score >= beta:
+                        break
+        if use_tt and (entry is None or entry[0] <= depth):
+            TT[ply][key] = (depth, -1 if best_score <= alpha_start else (1 if best_score >= beta else 0),
+                            best_score, best_move)
+        return best_score
+
+    # Evaluate depth-one children directly.
+    def frontier_node(our_small, our_medium, our_large, their_small, their_medium, their_large, depth, alpha,
+                      beta, ply, key):
+        """Search a depth-one node and evaluate its quiet children directly."""
         nonlocal node_budget, cuts, first_cuts
         node_budget -= 1
         if not node_budget:
             check_time()
         if ply >= 100:
             return draw_score
+        tt_move = -1
+        entry = None
+        if use_tt:
+            table = TT[ply]
+            entry = table.get(key)
+            if entry is not None:
+                if use_mdp and (alpha <= NEG_BAND or beta >= MATE_BAND):
+                    score = ply + 1 - WIN_SCORE
+                    if alpha < score:
+                        alpha = score
+                    score = WIN_SCORE - ply - 2
+                    if beta > score:
+                        beta = score
+                    if alpha >= beta:
+                        return alpha
+                entry_depth, entry_bound, entry_score, tt_move = entry
+                if entry_depth == 1 or (entry_depth > 1 and not tt_exact):
+                    if entry_bound == 0:
+                        return entry_score
+                    if entry_bound > 0:
+                        if entry_score >= beta:
+                            return entry_score
+                    elif entry_score <= alpha:
+                        return entry_score
         large_blocked = our_large | their_large
         medium_blocked = large_blocked | our_medium | their_medium
         large_targets = FN[large_blocked]
@@ -820,31 +986,398 @@ def _make_engine(tables, live, start_counts, config):
         their_small_tops = their_small & medium_targets
         our_tops = our_large | our_medium_tops | our_small_tops
         their_tops = their_large | their_medium_tops | their_small_tops
-        win_cells = COMPLETE[our_tops] & large_targets
-        if win_cells \
-                and can_win_now(our_small, our_medium, our_large, their_small, their_medium, their_large,
-                                win_cells, our_tops, their_tops, large_targets):
-            return WIN_SCORE - ply - 1
+        if entry is None:
+            win_cells = COMPLETE[our_tops] & large_targets
+            if win_cells \
+                    and can_win_now(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                                    win_cells, our_tops, their_tops, large_targets):
+                return WIN_SCORE - ply - 1
+            if use_mdp and (alpha <= NEG_BAND or beta >= MATE_BAND):
+                score = ply + 1 - WIN_SCORE
+                if alpha < score:
+                    alpha = score
+                score = WIN_SCORE - ply - 2
+                if beta > score:
+                    beta = score
+                if alpha >= beta:
+                    return alpha
         their_win_cells = COMPLETE[their_tops]
         win_cells = their_win_cells & large_targets
-        threatened = win_cells and ply < 99 \
-            and can_win_now(their_small, their_medium, their_large, our_small, our_medium, our_large,
-                            win_cells, their_tops, our_tops, large_targets)
-        if use_mdp:
-            score = ply + 1 - WIN_SCORE
-            if alpha < score:
-                alpha = score
-            score = WIN_SCORE - ply - 2
-            if beta > score:
-                beta = score
-            if alpha >= beta:
-                return alpha
+        if win_cells and ply < 99 \
+                and can_win_now(their_small, their_medium, their_large, our_small, our_medium, our_large,
+                                win_cells, their_tops, our_tops, large_targets):
+            return threat_node(our_small, our_medium, our_large, their_small, their_medium, their_large, 1,
+                               alpha, beta, ply, key, entry, tt_move, our_tops, their_tops, their_win_cells,
+                               large_targets, medium_targets, our_medium_tops, our_small_tops,
+                               their_medium_tops, their_small_tops)
+        alpha_start = alpha
+        best_score = -INF
+        best_move = -1
+        child_ply = ply + 1
+        key_change = XK[ply & 1]
+        killer1 = KILLER1[ply]
+        killer2 = KILLER2[ply]
+        can_prune = use_lmp and beta - alpha <= 1 and NEG_BAND < alpha < MATE_BAND and 100 - ply > 3
+        prune_limit = LMP_LIMIT[1] if can_prune else 0
+        searched = [tt_move] if tt_move >= 0 else []
+        killers_tried = ()
+        masks_ready = False
+        quiet_count = 0
+        neg_alpha = -alpha
+        neg_beta = -beta
+        bit_count = BC
+        n_their_small = bit_count[their_small]
+        n_their_medium = bit_count[their_medium]
+        n_their_large = bit_count[their_large]
+        near_end = child_ply > 88
+        child_cache = EVAL_CACHE[child_ply & 1] if not near_end else NO_CACHE
+        cached = child_cache.get
+        weights_kind = -1
+        # Stages: 0 TT move, 1 killers, 2 our fork cells, 3 their threats, 4 the rest by history.
+        for stage in (0, 1, 2, 3, 4):
+            if stage == 0:
+                if tt_move < 0:
+                    continue
+                batch = searched
+            elif stage == 1:
+                if killer1 < 0 or not use_kill:
+                    continue
+                small_targets = FN[medium_blocked | our_small | their_small]
+                batch = []
+                # killer_is_legal, inline.
+                for other_move in (killer1, killer2) if killer2 >= 0 else (killer1,):
+                    if other_move != tt_move:
+                        src = MSRC[other_move]
+                        if not src & their_win_cells:
+                            size = MSZ[other_move]
+                            if size == 2:
+                                if MDST[other_move] & large_targets \
+                                        and (src & our_large if src else BC[our_large] < start_large):
+                                    batch.append(other_move)
+                            elif size == 1:
+                                if MDST[other_move] & medium_targets \
+                                        and (src & our_medium_tops if src else BC[our_medium] < start_medium):
+                                    batch.append(other_move)
+                            elif MDST[other_move] & small_targets \
+                                    and (src & our_small_tops if src else BC[our_small] < start_small):
+                                batch.append(other_move)
+                if not batch:
+                    continue
+                searched = searched + batch
+                killers_tried = batch
+            else:
+                if not masks_ready:
+                    masks_ready = True
+                    small_targets = FN[medium_blocked | our_small | their_small]
+                    no_medium = NOT[our_medium | their_medium]
+                    our_on_theirs = (our_large & (their_medium | (their_small & no_medium))) \
+                        | (our_medium_tops & their_small)
+                    pinned = their_win_cells & our_on_theirs
+                    not_our_tops = NOT[our_tops]
+                    our_twos = L2[our_tops] & NOTOUCH[their_large]
+                    their_twos = L2[their_tops] & NOTOUCH[our_large]
+                    fork_cells = LS2[our_twos] & not_our_tops
+                    threat_cells = ((LS2[their_twos] & NOT[their_tops])
+                                    | (LS1[their_twos | L3[their_tops]] & their_tops)) & NOT[fork_cells]
+                    other_cells = NOT[fork_cells | threat_cells]
+                    tactical_cells = (LS1[our_twos] & not_our_tops) | threat_cells | their_tops
+                if stage == 2:
+                    stage_cells = fork_cells
+                elif stage == 3:
+                    stage_cells = threat_cells
+                else:
+                    stage_cells = other_cells
+                if not stage_cells:
+                    continue
+                batch = moves_to_cells(stage_cells, BC[our_large] < start_large,
+                                       BC[our_medium] < start_medium, BC[our_small] < start_small, our_large,
+                                       our_medium_tops, our_small_tops, large_targets, medium_targets,
+                                       small_targets, our_on_theirs, pinned, their_tops, HISTORY_KEY[ply & 1])
+                for other_move in searched:
+                    if other_move in batch:
+                        batch.remove(other_move)
+                if not batch:
+                    continue
+            for move in batch:
+                if can_prune and stage == 4 and not MDST[move] & tactical_cells:
+                    quiet_count += 1
+                    if quiet_count > prune_limit and best_score > NEG_BAND:
+                        continue
+                node_budget -= 1
+                if not node_budget:
+                    check_time()
+                child_key = key ^ key_change[move]
+                score = cached(child_key)
+                if score is None:
+                    size = MSZ[move]
+                    if size == 2:
+                        new_small = our_small
+                        new_medium = our_medium
+                        new_large = our_large ^ MX[move]
+                        new_large_blocked = new_large | their_large
+                        new_medium_blocked = new_large_blocked | our_medium | their_medium
+                        new_large_targets = FN[new_large_blocked]
+                        new_medium_targets = FN[new_medium_blocked]
+                        their_new_medium_tops = their_medium & new_large_targets
+                        new_medium_tops = our_medium & new_large_targets
+                        their_new_small_tops = their_small & new_medium_targets
+                        new_small_tops = our_small & new_medium_targets
+                        their_new_tops = their_large | their_new_medium_tops | their_new_small_tops
+                        new_tops = new_large | new_medium_tops | new_small_tops
+                        their_new_win_cells = COMPLETE[their_new_tops]
+                    elif size == 1:
+                        x_mask = MX[move]
+                        new_small = our_small
+                        new_medium = our_medium ^ x_mask
+                        new_large = our_large
+                        new_large_targets = large_targets
+                        new_medium_blocked = large_blocked | new_medium | their_medium
+                        new_medium_targets = FN[new_medium_blocked]
+                        their_new_medium_tops = their_medium_tops
+                        new_medium_tops = our_medium_tops ^ x_mask
+                        their_new_small_tops = their_small & new_medium_targets
+                        new_small_tops = our_small & new_medium_targets
+                        their_new_tops = their_large | their_new_medium_tops | their_new_small_tops
+                        new_tops = our_large | new_medium_tops | new_small_tops
+                        their_new_win_cells = COMPLETE[their_new_tops]
+                    else:
+                        x_mask = MX[move]
+                        new_small = our_small ^ x_mask
+                        new_medium = our_medium
+                        new_large = our_large
+                        new_large_targets = large_targets
+                        new_medium_blocked = medium_blocked
+                        new_medium_targets = medium_targets
+                        their_new_medium_tops = their_medium_tops
+                        new_medium_tops = our_medium_tops
+                        their_new_small_tops = their_small_tops
+                        new_small_tops = our_small_tops ^ x_mask
+                        their_new_tops = their_tops
+                        new_tops = our_tops ^ x_mask
+                        their_new_win_cells = their_win_cells
+                    if near_end:
+                        node_budget += 1
+                        score = quiescence(their_small, their_medium, their_large, new_small, new_medium,
+                                           new_large, 0, neg_beta, neg_alpha, child_ply, child_key)
+                    else:
+                        new_win_cells = COMPLETE[new_tops]
+                        if their_new_win_cells or new_win_cells:
+                            win_cells = their_new_win_cells & new_large_targets
+                            if win_cells \
+                                    and (n_their_large < start_large
+                                         or can_win_now(their_small, their_medium, their_large, new_small,
+                                                        new_medium, new_large, win_cells, their_new_tops,
+                                                        new_tops, new_large_targets)):
+                                child_cache[child_key] = WIN_SCORE
+                                score = WIN_SCORE - child_ply - 1
+                            else:
+                                win_cells = new_win_cells & new_large_targets
+                                if win_cells \
+                                        and can_win_now(new_small, new_medium, new_large, their_small,
+                                                        their_medium, their_large, win_cells, new_tops,
+                                                        their_new_tops, new_large_targets):
+                                    if quiescence_limit < 0 and child_ply - root_ply < quiescence_guard:
+                                        score = quiescence_defences(their_small, their_medium, their_large,
+                                                                    new_small, new_medium, new_large, 0,
+                                                                    neg_beta, neg_alpha, child_ply, child_key,
+                                                                    their_new_tops, new_tops, new_win_cells,
+                                                                    new_large_targets, new_medium_targets,
+                                                                    their_new_medium_tops,
+                                                                    their_new_small_tops, new_medium_tops,
+                                                                    new_small_tops)
+                                    else:
+                                        node_budget += 1
+                                        score = quiescence(their_small, their_medium, their_large, new_small,
+                                                           new_medium, new_large, 0, neg_beta, neg_alpha,
+                                                           child_ply, child_key)
+                        if score is None:
+                            move_kind = MKIND[move]
+                            # Terms that depend only on piece counts: shared by all board moves.
+                            if move_kind != weights_kind:
+                                if weights_kind < 0:
+                                    their_large_lines = TC[their_large]
+                                    their_large_value = VL[their_large]
+                                    their_fortress = their_large_lines == NLIVE \
+                                        and n_their_large + n_their_medium + n_their_small
+                                weights_kind = move_kind
+                                n_new_small = bit_count[our_small]
+                                n_new_medium = bit_count[our_medium]
+                                n_new_large = bit_count[our_large]
+                                if move_kind:
+                                    if move_kind == 3:
+                                        n_new_large += 1
+                                    elif move_kind == 2:
+                                        n_new_medium += 1
+                                    else:
+                                        n_new_small += 1
+                                (w_open_two, w_fork, w_dead_three, w_large_line, w_fortress, w_key_cell,
+                                 w_reserve_large, w_reserve_other, w_free_large, w_mobility, w_pinned,
+                                 w_buried, w_battery,
+                                 w_tempo) = WEIGHT_ROWS[16 - n_new_small - n_new_medium - n_new_large
+                                                        - n_their_small - n_their_medium - n_their_large]
+                                count_terms = w_reserve_large * (n_new_large - n_their_large) \
+                                    + w_reserve_other * (n_new_small + n_new_medium - n_their_small
+                                                         - n_their_medium) + w_tempo
+                                small_hand_diff = SMALL_IN_HAND[n_their_small] - SMALL_IN_HAND[n_new_small]
+                                medium_hand_diff = MEDIUM_IN_HAND[n_their_medium] \
+                                    - MEDIUM_IN_HAND[n_new_medium]
+                                large_source_term = (LARGE_SOURCES[n_their_large]
+                                                     - LARGE_SOURCES[n_new_large]) * w_mobility
+                            no_medium_after = NOT[their_medium | new_medium]
+                            theirs_under_large = their_medium | (their_small & no_medium_after)
+                            ours_under_large = new_medium | (new_small & no_medium_after)
+                            their_large_on_ours = their_large & ours_under_large
+                            our_large_on_theirs = new_large & theirs_under_large
+                            their_free_large = their_large ^ their_large_on_ours
+                            our_free_large = new_large ^ our_large_on_theirs
+                            blocks_theirs = new_large
+                            blocks_ours = their_large
+                            dead_threes = 0
+                            pinned_term = 0
+                            if new_win_cells:
+                                pins = new_win_cells \
+                                    & (their_large_on_ours | (their_new_medium_tops & new_small))
+                                dead_threes = -THREE_COUNT[new_tops]
+                                if pins:
+                                    dead_threes -= bit_count[pins]
+                                    pinned_term = bit_count[pins & their_new_medium_tops] \
+                                        + 2 * bit_count[pins & their_large]
+                                    if n_their_large >= start_large \
+                                            and not their_large ^ (their_large & pins):
+                                        blocks_theirs |= new_medium_tops
+                                        if n_their_medium >= start_medium \
+                                                and not their_new_medium_tops \
+                                                ^ (their_new_medium_tops & pins):
+                                            blocks_theirs |= new_small_tops
+                                their_free_large &= NOT[new_win_cells]
+                            if their_new_win_cells:
+                                pins = their_new_win_cells \
+                                    & (our_large_on_theirs | (new_medium_tops & their_small))
+                                dead_threes += THREE_COUNT[their_new_tops]
+                                if pins:
+                                    dead_threes += bit_count[pins]
+                                    pinned_term -= bit_count[pins & new_medium_tops] \
+                                        + 2 * bit_count[pins & new_large]
+                                    if n_new_large >= start_large and not new_large ^ (new_large & pins):
+                                        blocks_ours |= their_new_medium_tops
+                                        if n_new_medium >= start_medium \
+                                                and not new_medium_tops ^ (new_medium_tops & pins):
+                                            blocks_ours |= their_new_small_tops
+                                our_free_large &= NOT[their_new_win_cells]
+                            their_new_twos = L2[their_new_tops] & NOTOUCH[blocks_theirs]
+                            new_twos = L2[new_tops] & NOTOUCH[blocks_ours]
+                            fork_term = 0
+                            forks = LS2[their_new_twos]
+                            if forks:
+                                forks &= NOT[their_new_tops]
+                                if forks and (n_their_large < start_large or their_free_large):
+                                    fork_term = 2 * bit_count[forks]
+                            forks = LS2[new_twos]
+                            if forks:
+                                forks &= NOT[new_tops]
+                                if forks and (n_new_large < start_large or our_free_large):
+                                    fork_term -= bit_count[forks]
+                            our_large_lines = TC[new_large]
+                            score = (w_open_two * (bit_count[their_new_twos] - bit_count[new_twos])
+                                     + w_fork * fork_term + w_dead_three * dead_threes
+                                     + w_large_line * (their_large_lines - our_large_lines)
+                                     + w_key_cell * (VS[their_new_small_tops] + VM[their_new_medium_tops]
+                                                     + their_large_value - VS[new_small_tops]
+                                                     - VM[new_medium_tops] - VL[new_large]) + count_terms
+                                     + w_free_large * (bit_count[their_free_large]
+                                                       - bit_count[our_free_large])
+                                     + w_mobility
+                                     * ((small_hand_diff + bit_count[their_new_small_tops]
+                                         - bit_count[new_small_tops])
+                                        * FREE_COUNT[new_medium_blocked | their_small | new_small]
+                                        + (medium_hand_diff + bit_count[their_new_medium_tops]
+                                           - bit_count[new_medium_tops]) * bit_count[new_medium_targets])
+                                     + w_pinned * pinned_term
+                                     + w_buried * (bit_count[their_small & new_tops]
+                                                   + 2 * bit_count[their_medium & new_tops]
+                                                   - bit_count[new_small & their_new_tops]
+                                                   - 2 * bit_count[new_medium & their_new_tops])
+                                     + w_battery * (bit_count[their_large & theirs_under_large]
+                                                    + bit_count[their_new_medium_tops & their_small]
+                                                    - bit_count[new_large & ours_under_large]
+                                                    - bit_count[new_medium_tops & new_small]))
+                            if large_source_term:
+                                score += large_source_term * bit_count[new_large_targets]
+                            if their_fortress and (their_new_tops != their_large or their_fortress < 8):
+                                score += w_fortress
+                            if our_large_lines == NLIVE \
+                                    and (new_tops != new_large
+                                         or n_new_small + n_new_medium + n_new_large < 8):
+                                score -= w_fortress
+                            if score > EVAL_CLIP:
+                                score = EVAL_CLIP
+                            elif score < NEG_CLIP:
+                                score = NEG_CLIP
+                            child_cache[child_key] = score
+                elif score == WIN_SCORE:
+                    score = WIN_SCORE - child_ply - 1
+                score = -score
+                if score > best_score:
+                    if score >= beta and use_ab:
+                        cuts += 1
+                        if best_score == -INF:
+                            first_cuts += 1
+                        best_score = score
+                        best_move = move
+                        break
+                    best_score = score
+                    best_move = move
+                    if score > alpha and use_ab:
+                        alpha = score
+                        neg_alpha = -score
+            else:
+                continue
+            move = best_move
+            if use_kill and killer1 != move:
+                KILLER2[ply] = killer1
+                KILLER1[ply] = move
+            if use_hist:
+                if stage == 4:
+                    tried = list(killers_tried) + batch[:batch.index(move)]
+                    if tried:
+                        update_history(HISTORY[ply & 1], move, 1, tried)
+                elif stage == 1:
+                    tried = batch[:batch.index(move)]
+                    if tried:
+                        update_history(HISTORY[ply & 1], move, 1, tried)
+            break
+        if best_move < 0:
+            return -(WIN_SCORE - ply - 1)
+        if use_tt and (entry is None or entry[0] <= 1):
+            table[key] = (1, -1 if best_score <= alpha_start else (1 if best_score >= beta else 0),
+                          best_score, best_move)
+        return best_score
+
+    # Search reference: https://github.com/AndyGrant/Ethereal/blob/master/src/search.c
+    def alpha_beta(our_small, our_medium, our_large, their_small, their_medium, their_large, depth, alpha,
+                   beta, ply, key):
+        """Search with alpha-beta, move ordering, and enabled reductions."""
+        nonlocal node_budget, cuts, first_cuts
+        node_budget -= 1
+        if not node_budget:
+            check_time()
+        if ply >= 100:
+            return draw_score
         tt_move = -1
         entry = None
         if use_tt:
             table = TT[ply]
             entry = table.get(key)
             if entry is not None:
+                if use_mdp and (alpha <= NEG_BAND or beta >= MATE_BAND):
+                    score = ply + 1 - WIN_SCORE
+                    if alpha < score:
+                        alpha = score
+                    score = WIN_SCORE - ply - 2
+                    if beta > score:
+                        beta = score
+                    if alpha >= beta:
+                        return alpha
                 entry_depth, entry_bound, entry_score, tt_move = entry
                 if entry_depth == depth or (entry_depth > depth and not tt_exact):
                     if entry_bound == 0:
@@ -854,28 +1387,124 @@ def _make_engine(tables, live, start_counts, config):
                             return entry_score
                     elif entry_score <= alpha:
                         return entry_score
+        large_blocked = our_large | their_large
+        medium_blocked = large_blocked | our_medium | their_medium
+        large_targets = FN[large_blocked]
+        medium_targets = FN[medium_blocked]
+        our_medium_tops = our_medium & large_targets
+        their_medium_tops = their_medium & large_targets
+        our_small_tops = our_small & medium_targets
+        their_small_tops = their_small & medium_targets
+        our_tops = our_large | our_medium_tops | our_small_tops
+        their_tops = their_large | their_medium_tops | their_small_tops
+        if entry is None:
+            win_cells = COMPLETE[our_tops] & large_targets
+            if win_cells \
+                    and can_win_now(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                                    win_cells, our_tops, their_tops, large_targets):
+                return WIN_SCORE - ply - 1
+            if use_mdp and (alpha <= NEG_BAND or beta >= MATE_BAND):
+                score = ply + 1 - WIN_SCORE
+                if alpha < score:
+                    alpha = score
+                score = WIN_SCORE - ply - 2
+                if beta > score:
+                    beta = score
+                if alpha >= beta:
+                    return alpha
+        their_win_cells = COMPLETE[their_tops]
+        win_cells = their_win_cells & large_targets
+        if win_cells and ply < 99 \
+                and can_win_now(their_small, their_medium, their_large, our_small, our_medium, our_large,
+                                win_cells, their_tops, our_tops, large_targets):
+            return threat_node(our_small, our_medium, our_large, their_small, their_medium, their_large,
+                               depth, alpha, beta, ply, key, entry, tt_move, our_tops, their_tops,
+                               their_win_cells, large_targets, medium_targets, our_medium_tops,
+                               our_small_tops, their_medium_tops, their_small_tops)
         alpha_start = alpha
         best_score = -INF
         best_move = -1
         child_ply = ply + 1
         child_depth = depth - 1
         key_change = XK[ply & 1]
-        if threatened:
-            moves = list(defences(our_small, our_medium, our_large, their_small, their_medium, their_large,
-                                  our_tops, their_tops, their_win_cells, large_targets, medium_targets,
-                                  our_medium_tops, our_small_tops, their_medium_tops, their_small_tops))
-            if not moves:
-                return no_defence_score(our_small, our_medium, our_large, their_small, their_medium,
-                                        their_large, ply)
-            if tt_move >= 0 and moves[0] != tt_move and tt_move in moves:
-                moves.remove(tt_move)
-                moves.insert(0, tt_move)
-            if use_ext and len(moves) == 1:
-                child_depth = depth
-            is_pv = beta - alpha > 1
-            move_number = 0
-            for move in moves:
+        killer1 = KILLER1[ply]
+        killer2 = KILLER2[ply]
+        is_pv = beta - alpha > 1
+        pvs_node = is_pv and use_pvs and use_ab
+        can_reduce = use_lmr and depth >= 3 and not is_pv and 100 - ply > depth
+        can_prune = use_lmp and depth <= 3 and not is_pv and NEG_BAND < alpha < MATE_BAND \
+            and 100 - ply > depth + 2
+        prune_limit = LMP_LIMIT[depth] if can_prune else 0
+        searched = [tt_move] if tt_move >= 0 else []
+        killers_tried = ()
+        masks_ready = False
+        quiet_count = 0
+        move_number = 0
+        child_search = frontier_node if child_depth == 1 else alpha_beta
+        # Stages: 0 TT move, 1 killers, 2 our fork cells, 3 their threats, 4 the rest by history.
+        for stage in (0, 1, 2, 3, 4):
+            if stage == 0:
+                if tt_move < 0:
+                    continue
+                batch = searched
+            elif stage == 1:
+                if killer1 < 0 or not use_kill:
+                    continue
+                small_targets = FN[medium_blocked | our_small | their_small]
+                batch = []
+                if killer1 != tt_move \
+                        and killer_is_legal(killer1, our_small, our_medium, our_large, our_medium_tops,
+                                            our_small_tops, large_targets, medium_targets, small_targets,
+                                            their_win_cells):
+                    batch.append(killer1)
+                if killer2 >= 0 and killer2 != tt_move \
+                        and killer_is_legal(killer2, our_small, our_medium, our_large, our_medium_tops,
+                                            our_small_tops, large_targets, medium_targets, small_targets,
+                                            their_win_cells):
+                    batch.append(killer2)
+                if not batch:
+                    continue
+                searched = searched + batch
+                killers_tried = batch
+            else:
+                if not masks_ready:
+                    masks_ready = True
+                    small_targets = FN[medium_blocked | our_small | their_small]
+                    no_medium = NOT[our_medium | their_medium]
+                    our_on_theirs = (our_large & (their_medium | (their_small & no_medium))) \
+                        | (our_medium_tops & their_small)
+                    pinned = their_win_cells & our_on_theirs
+                    not_our_tops = NOT[our_tops]
+                    our_twos = L2[our_tops] & NOTOUCH[their_large]
+                    their_twos = L2[their_tops] & NOTOUCH[our_large]
+                    fork_cells = LS2[our_twos] & not_our_tops
+                    threat_cells = ((LS2[their_twos] & NOT[their_tops])
+                                    | (LS1[their_twos | L3[their_tops]] & their_tops)) & NOT[fork_cells]
+                    other_cells = NOT[fork_cells | threat_cells]
+                    tactical_cells = (LS1[our_twos] & not_our_tops) | threat_cells | their_tops
+                if stage == 2:
+                    stage_cells = fork_cells
+                elif stage == 3:
+                    stage_cells = threat_cells
+                else:
+                    stage_cells = other_cells
+                if not stage_cells:
+                    continue
+                batch = moves_to_cells(stage_cells, BC[our_large] < start_large,
+                                       BC[our_medium] < start_medium, BC[our_small] < start_small, our_large,
+                                       our_medium_tops, our_small_tops, large_targets, medium_targets,
+                                       small_targets, our_on_theirs, pinned, their_tops, HISTORY_KEY[ply & 1])
+                for other_move in searched:
+                    if other_move in batch:
+                        batch.remove(other_move)
+                if not batch:
+                    continue
+            for move in batch:
                 move_number += 1
+                if can_prune and stage == 4 and not MDST[move] & tactical_cells:
+                    quiet_count += 1
+                    if quiet_count > prune_limit and best_score > NEG_BAND:
+                        continue
                 size = MSZ[move]
                 x_mask = MX[move]
                 if size == 2:
@@ -890,225 +1519,67 @@ def _make_engine(tables, live, start_counts, config):
                     new_small = our_small ^ x_mask
                     new_medium = our_medium
                     new_large = our_large
-                if child_depth > 0:
-                    child_key = key ^ key_change[move]
-                    if is_pv and move_number > 1 and use_pvs and use_ab:
-                        score = -alpha_beta(their_small, their_medium, their_large, new_small, new_medium,
-                                            new_large, child_depth, -alpha - 1, -alpha, child_ply, child_key)
-                        if alpha < score < beta:
-                            score = -alpha_beta(their_small, their_medium, their_large, new_small, new_medium,
-                                                new_large, child_depth, -beta, -alpha, child_ply, child_key)
-                    else:
-                        score = -alpha_beta(their_small, their_medium, their_large, new_small, new_medium,
-                                            new_large, child_depth, -beta, -alpha, child_ply, child_key)
+                child_key = key ^ key_change[move]
+                if pvs_node and move_number > 1:
+                    score = -child_search(their_small, their_medium, their_large, new_small, new_medium,
+                                          new_large, child_depth, -alpha - 1, -alpha, child_ply, child_key)
+                    if alpha < score < beta:
+                        score = -child_search(their_small, their_medium, their_large, new_small, new_medium,
+                                              new_large, child_depth, -beta, -alpha, child_ply, child_key)
                 else:
-                    score = -quiescence(their_small, their_medium, their_large, new_small, new_medium,
-                                        new_large, 0, -beta, -alpha, child_ply)
+                    reduction = 0
+                    if can_reduce and move_number > 5 and stage == 4 and not MDST[move] & tactical_cells:
+                        src = MSRC[move]
+                        if not (src
+                                and src
+                                & ((our_large & (our_medium | (our_small & no_medium)))
+                                   | (our_medium_tops & our_small))):
+                            reduction = LMR[depth][move_number]
+                            if reduction > depth - 2:
+                                reduction = depth - 2
+                    if reduction > 0:
+                        reduced_depth = child_depth - reduction
+                        score = -(frontier_node if reduced_depth == 1
+                                  else alpha_beta)(their_small, their_medium, their_large, new_small,
+                                                   new_medium, new_large, reduced_depth, -beta, -alpha,
+                                                   child_ply, child_key)
+                        if score > alpha:
+                            score = -child_search(their_small, their_medium, their_large, new_small,
+                                                  new_medium, new_large, child_depth, -beta, -alpha,
+                                                  child_ply, child_key)
+                    else:
+                        score = -child_search(their_small, their_medium, their_large, new_small, new_medium,
+                                              new_large, child_depth, -beta, -alpha, child_ply, child_key)
                 if score > best_score:
                     best_score = score
                     best_move = move
                     if use_ab and score > alpha:
                         alpha = score
                         if score >= beta:
+                            cuts += 1
+                            if move_number == 1:
+                                first_cuts += 1
                             break
-        else:
-            history_key = HISTORY_KEY[ply & 1]
-            killer1 = KILLER1[ply]
-            killer2 = KILLER2[ply]
-            at_frontier = depth == 1
-            is_pv = beta - alpha > 1
-            can_reduce = use_lmr and depth >= 3 and not is_pv and 100 - ply > depth
-            can_prune = use_lmp and depth <= 3 and not is_pv and -MATE_BAND < alpha < MATE_BAND \
-                and 100 - ply > depth + 2
-            prune_limit = LMP_LIMIT[depth] if can_prune else 0
-            searched = [tt_move] if tt_move >= 0 else []
-            killers_tried = ()
-            masks_ready = False
-            quiet_count = 0
-            move_number = 0
-            # Stages: 0 TT move, 1 killers, 2 our fork cells, 3 their threats, 4 the rest by history.
-            for stage in (0, 1, 2, 3, 4):
-                if stage == 0:
-                    if tt_move < 0:
-                        continue
-                    batch = searched
-                elif stage == 1:
-                    if killer1 < 0 or not use_kill:
-                        continue
-                    small_targets = FN[medium_blocked | our_small | their_small]
-                    batch = []
-                    if killer1 != tt_move \
-                            and killer_is_legal(killer1, our_small, our_medium, our_large, our_medium_tops,
-                                                our_small_tops, large_targets, medium_targets, small_targets,
-                                                their_win_cells):
-                        batch.append(killer1)
-                    if killer2 >= 0 and killer2 != tt_move \
-                            and killer_is_legal(killer2, our_small, our_medium, our_large, our_medium_tops,
-                                                our_small_tops, large_targets, medium_targets, small_targets,
-                                                their_win_cells):
-                        batch.append(killer2)
-                    if not batch:
-                        continue
-                    searched = searched + batch
-                    killers_tried = batch
-                else:
-                    if not masks_ready:
-                        masks_ready = True
-                        small_targets = FN[medium_blocked | our_small | their_small]
-                        have_large = BC[our_large] < start_large
-                        have_medium = BC[our_medium] < start_medium
-                        have_small = BC[our_small] < start_small
-                        no_medium = NOT[our_medium | their_medium]
-                        our_on_theirs = (our_large & (their_medium | (their_small & no_medium))) \
-                            | (our_medium_tops & their_small)
-                        pinned = their_win_cells & our_on_theirs
-                        not_our_tops = NOT[our_tops]
-                        our_twos = L2[our_tops] & NOTOUCH[their_large]
-                        their_twos = L2[their_tops] & NOTOUCH[our_large]
-                        fork_cells = LS2[our_twos] & not_our_tops
-                        threat_cells = ((LS2[their_twos] & NOT[their_tops])
-                                        | (LS1[their_twos | L3[their_tops]] & their_tops)) & NOT[fork_cells]
-                        other_cells = NOT[fork_cells | threat_cells]
-                        tactical_cells = (LS1[our_twos] & not_our_tops) | threat_cells | their_tops
-                    if stage == 2:
-                        stage_cells = fork_cells
-                    elif stage == 3:
-                        stage_cells = threat_cells
-                    else:
-                        stage_cells = other_cells
-                    if not stage_cells:
-                        continue
-                    batch = moves_to_cells(stage_cells, have_large, have_medium, have_small, our_large,
-                                           our_medium_tops, our_small_tops, large_targets, medium_targets,
-                                           small_targets, our_on_theirs, pinned, their_tops, history_key)
-                    for other_move in searched:
-                        if other_move in batch:
-                            batch.remove(other_move)
-                    if not batch:
-                        continue
-                if at_frontier:
-                    neg_alpha = -alpha
-                    neg_beta = -beta
-                    frontier_ply = child_ply
-                    for move in batch:
-                        if can_prune and stage == 4 and not MDST[move] & tactical_cells:
-                            quiet_count += 1
-                            if quiet_count > prune_limit and best_score > -MATE_BAND:
-                                continue
-                        size = MSZ[move]
-                        if size == 2:
-                            score = -quiescence(their_small, their_medium, their_large, our_small, our_medium,
-                                                our_large ^ MX[move], 0, neg_beta, neg_alpha, frontier_ply)
-                        elif size == 1:
-                            score = -quiescence(their_small, their_medium, their_large, our_small,
-                                                our_medium ^ MX[move], our_large, 0, neg_beta, neg_alpha,
-                                                frontier_ply)
-                        else:
-                            score = -quiescence(their_small, their_medium, their_large, our_small ^ MX[move],
-                                                our_medium, our_large, 0, neg_beta, neg_alpha, frontier_ply)
-                        if score > best_score:
-                            if score >= beta and use_ab:
-                                cuts += 1
-                                if best_score == -INF:
-                                    first_cuts += 1
-                                best_score = score
-                                best_move = move
-                                break
-                            best_score = score
-                            best_move = move
-                            if score > alpha and use_ab:
-                                alpha = score
-                                neg_alpha = -score
-                    else:
-                        continue
-                else:
-                    for move in batch:
-                        move_number += 1
-                        if can_prune and stage == 4 and not MDST[move] & tactical_cells:
-                            quiet_count += 1
-                            if quiet_count > prune_limit and best_score > -MATE_BAND:
-                                continue
-                        size = MSZ[move]
-                        x_mask = MX[move]
-                        if size == 2:
-                            new_small = our_small
-                            new_medium = our_medium
-                            new_large = our_large ^ x_mask
-                        elif size == 1:
-                            new_small = our_small
-                            new_medium = our_medium ^ x_mask
-                            new_large = our_large
-                        else:
-                            new_small = our_small ^ x_mask
-                            new_medium = our_medium
-                            new_large = our_large
-                        child_key = key ^ key_change[move]
-                        if is_pv and move_number > 1 and use_pvs and use_ab:
-                            score = -alpha_beta(their_small, their_medium, their_large, new_small, new_medium,
-                                                new_large, child_depth, -alpha - 1, -alpha, child_ply,
-                                                child_key)
-                            if alpha < score < beta:
-                                score = -alpha_beta(their_small, their_medium, their_large, new_small,
-                                                    new_medium, new_large, child_depth, -beta, -alpha,
-                                                    child_ply, child_key)
-                        else:
-                            reduction = 0
-                            if can_reduce and move_number > 5 and stage == 4 \
-                                    and not MDST[move] & tactical_cells:
-                                src = MSRC[move]
-                                if not (src
-                                        and src
-                                        & ((our_large & (our_medium | (our_small & no_medium)))
-                                           | (our_medium_tops & our_small))):
-                                    reduction = LMR[depth][move_number]
-                                    if reduction > depth - 2:
-                                        reduction = depth - 2
-                            if reduction > 0:
-                                score = -alpha_beta(their_small, their_medium, their_large, new_small,
-                                                    new_medium, new_large, child_depth - reduction, -beta,
-                                                    -alpha, child_ply, child_key)
-                                if score > alpha:
-                                    score = -alpha_beta(their_small, their_medium, their_large, new_small,
-                                                        new_medium, new_large, child_depth, -beta, -alpha,
-                                                        child_ply, child_key)
-                            else:
-                                score = -alpha_beta(their_small, their_medium, their_large, new_small,
-                                                    new_medium, new_large, child_depth, -beta, -alpha,
-                                                    child_ply, child_key)
-                        if score > best_score:
-                            best_score = score
-                            best_move = move
-                            if use_ab and score > alpha:
-                                alpha = score
-                                if score >= beta:
-                                    cuts += 1
-                                    if move_number == 1:
-                                        first_cuts += 1
-                                    break
-                    else:
-                        continue
-                move = best_move
-                if stage == 1 or stage == 4 \
-                        or (stage == 0 and not MDST[move] & their_tops
-                            and not COMPLETE[our_tops | MDST[move]]):
-                    if use_kill and killer1 != move:
-                        KILLER2[ply] = killer1
-                        KILLER1[ply] = move
-                    if use_hist:
-                        if stage == 4:
-                            tried = list(killers_tried) + batch[:batch.index(move)]
-                        elif stage == 1:
-                            tried = batch[:batch.index(move)]
-                        else:
-                            tried = ()
-                        if tried or depth > 3:
-                            update_history(HISTORY[ply & 1], move, depth, tried)
-                elif at_frontier and use_kill and killer1 != move:
+            else:
+                continue
+            move = best_move
+            if stage == 1 or stage == 4 \
+                    or (stage == 0 and not MDST[move] & their_tops and not COMPLETE[our_tops | MDST[move]]):
+                if use_kill and killer1 != move:
                     KILLER2[ply] = killer1
                     KILLER1[ply] = move
-                break
-            if best_move < 0:
-                return -(WIN_SCORE - ply - 1)
+                if use_hist:
+                    if stage == 4:
+                        tried = list(killers_tried) + batch[:batch.index(move)]
+                    elif stage == 1:
+                        tried = batch[:batch.index(move)]
+                    else:
+                        tried = ()
+                    if tried or depth > 3:
+                        update_history(HISTORY[ply & 1], move, depth, tried)
+            break
+        if best_move < 0:
+            return -(WIN_SCORE - ply - 1)
         if use_tt and (entry is None or entry[0] <= depth):
             table[key] = (depth, -1 if best_score <= alpha_start else (1 if best_score >= beta else 0),
                           best_score, best_move)
@@ -1141,7 +1612,6 @@ def _make_engine(tables, live, start_counts, config):
         return our_large | (our_medium & large_targets) | (our_small & medium_targets), their_large \
             | (their_medium & large_targets) | (their_small & medium_targets)
 
-    # Check immediate wins and necessary defenses.
     def classify_root_moves(our_small, our_medium, our_large, their_small, their_medium, their_large, ply):
         """Return a winning move, safe moves, and non-revealing moves."""
         safe = []
@@ -1204,6 +1674,9 @@ def _make_engine(tables, live, start_counts, config):
                 for index in range(102):
                     if TT[index]:
                         TT[index] = {}
+        if len(EVAL_CACHE[0]) + len(EVAL_CACHE[1]) > _EVAL_CACHE_CAP * 2 // 3:
+            EVAL_CACHE[0].clear()
+            EVAL_CACHE[1].clear()
         for history_row in HISTORY:
             for move in range(816):
                 history_row[move] = (history_row[move] + PRIOR[move]) >> 1
@@ -1274,23 +1747,25 @@ def _make_engine(tables, live, start_counts, config):
                     child_key = root_key ^ key_change[move]
                     # A position we already made counts for less, more each time.
                     penalty = min(played_positions.get(child_key, 0), 4) * repeat_penalty
-                    alpha_rep = alpha + penalty
+                    # Penalties apply to heuristic scores only, never to a proven bound.
+                    alpha_rep = alpha + penalty if -MATE_BAND < alpha < MATE_BAND else alpha
                     if child_depth > 0:
+                        child_search = frontier_node if child_depth == 1 else alpha_beta
                         if index == 0 or not use_pvs or not use_ab:
-                            score = -alpha_beta(their_small, their_medium, their_large, new_small, new_medium,
-                                                new_large, child_depth, -INF, -alpha_rep, child_ply,
-                                                child_key)
+                            score = -child_search(their_small, their_medium, their_large, new_small,
+                                                  new_medium, new_large, child_depth, -INF, -alpha_rep,
+                                                  child_ply, child_key)
                         else:
-                            score = -alpha_beta(their_small, their_medium, their_large, new_small, new_medium,
-                                                new_large, child_depth, -alpha_rep - 1, -alpha_rep, child_ply,
-                                                child_key)
+                            score = -child_search(their_small, their_medium, their_large, new_small,
+                                                  new_medium, new_large, child_depth, -alpha_rep - 1,
+                                                  -alpha_rep, child_ply, child_key)
                             if score > alpha_rep:
-                                score = -alpha_beta(their_small, their_medium, their_large, new_small,
-                                                    new_medium, new_large, child_depth, -INF, -alpha_rep,
-                                                    child_ply, child_key)
+                                score = -child_search(their_small, their_medium, their_large, new_small,
+                                                      new_medium, new_large, child_depth, -INF, -alpha_rep,
+                                                      child_ply, child_key)
                     else:
                         score = -quiescence(their_small, their_medium, their_large, new_small, new_medium,
-                                            new_large, 0, -INF, -alpha_rep, child_ply)
+                                            new_large, 0, -INF, -alpha_rep, child_ply, child_key)
                     if penalty and -MATE_BAND < score < MATE_BAND:
                         score -= penalty
                     scores[move] = score
@@ -1335,13 +1810,17 @@ def _make_engine(tables, live, start_counts, config):
         """Clear every search table (after a memory error)."""
         for table in TT:
             table.clear()
+        EVAL_CACHE[0].clear()
+        EVAL_CACHE[1].clear()
 
     return {"search_root": search_root, "quiescence": quiescence, "alpha_beta": alpha_beta,
             "can_win_now": can_win_now, "defences": defences, "moves_to_cells": moves_to_cells,
             "legal_moves": legal_moves, "classify_root_moves": classify_root_moves,
             "no_defence_score": no_defence_score, "tops": tops, "position_key": position_key,
             "apply_move": apply_move, "clear_tables": clear_tables, "killer_is_legal": killer_is_legal,
-            "TT": TT, "HISTORY": HISTORY, "KILLER1": KILLER1, "KILLER2": KILLER2, "WEIGHT_ROWS": WEIGHT_ROWS}
+            "frontier_node": frontier_node, "threat_node": threat_node,
+            "quiescence_defences": quiescence_defences, "EVAL_CACHE": EVAL_CACHE, "TT": TT,
+            "HISTORY": HISTORY, "KILLER1": KILLER1, "KILLER2": KILLER2, "WEIGHT_ROWS": WEIGHT_ROWS}
 
 
 @register_agent("student_agent")
@@ -1471,7 +1950,6 @@ class StudentAgent(Agent):
         src, dest, size = self._tables.DECODE[code]
         return Move(src, dest, size)
 
-    # Use the course rules for a legal fallback.
     def _fallback(self, board, reserves, player, first_move, start_time):
         """Find a fallback move, checking immediate tactics while time remains."""
         moves = get_valid_moves(board, reserves, player)
@@ -1603,6 +2081,12 @@ class StudentAgent(Agent):
                     first_move = get_valid_moves(board, reserves, player)[0]
                     move = self._choose_move(board, reserves, player, start_time)
             except MemoryError:
+                try:
+                    # gc is off and the engine's closures form cycles: empty its tables before dropping it.
+                    if self._engine is not None:
+                        self._engine["clear_tables"]()
+                except Exception:
+                    pass
                 self._engine = None
                 self._engine_key = None
                 self.last_info = {"error": "MemoryError"}
